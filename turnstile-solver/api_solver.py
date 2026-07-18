@@ -10,13 +10,37 @@ import argparse
 from quart import Quart, request, jsonify
 from camoufox.async_api import AsyncCamoufox
 from patchright.async_api import async_playwright
-from db_results import init_db, save_result, load_result, cleanup_old_results
+from db_results import (
+    init_db,
+    save_result,
+    save_failure_if_pending,
+    load_result,
+    cleanup_old_results,
+)
 from browser_configs import browser_config
 from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 from rich.align import Align
 from rich import box
+
+
+def _env_float(name: str, default: float, minimum: float, maximum: float) -> float:
+    """Read a bounded float without letting a bad env value break startup."""
+    try:
+        value = float(os.getenv(name, str(default)) or default)
+    except (TypeError, ValueError):
+        value = float(default)
+    return max(float(minimum), min(float(maximum), value))
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    """Read a bounded integer without letting a bad env value break startup."""
+    try:
+        value = int(os.getenv(name, str(default)) or default)
+    except (TypeError, ValueError):
+        value = int(default)
+    return max(int(minimum), min(int(maximum), value))
 
 
 
@@ -68,7 +92,8 @@ class TurnstileAPIServer:
         self.headless = headless
         self.thread_count = max(1, int(thread or 1))
         self.proxy_support = proxy_support
-        self.browser_pool = asyncio.Queue()
+        # A bounded queue catches duplicate returns instead of silently growing.
+        self.browser_pool = asyncio.Queue(maxsize=self.thread_count)
         self.use_random_config = use_random_config
         self.browser_name = browser_name
         self.browser_version = browser_version
@@ -87,12 +112,45 @@ class TurnstileAPIServer:
             self.idle_sec = 0.0
         self._pool_ready = False
         self._pool_lock: Optional[asyncio.Lock] = None
+        self._task_lock: Optional[asyncio.Lock] = None
         self._owned_browsers: list = []
         self._playwright = None
-        self._camoufox = None
+        # AsyncCamoufox.start() is a context-manager entry. Reusing one manager
+        # for multiple starts overwrites its connection and leaks all earlier
+        # drivers, so each slot owns exactly one manager.
+        self._camoufox_managers: dict[int, object] = {}
         self._last_used = 0.0
         self._idle_task: Optional[asyncio.Task] = None
+        self._cleanup_task: Optional[asyncio.Task] = None
+        self._warm_task: Optional[asyncio.Task] = None
+        self._resource_cleanup_tasks: set[asyncio.Future] = set()
         self._in_flight = 0
+        self._checked_out = 0
+        self._tasks: dict[asyncio.Task, tuple[str, float]] = {}
+        self._maintenance = False
+        self._last_error: Optional[str] = None
+        self._timeouts = 0
+        self._pool_rebuilds = 0
+        self._degraded = False
+
+        self.task_timeout_sec = _env_float(
+            "TURNSTILE_TASK_TIMEOUT_SEC", 90.0, 15.0, 600.0
+        )
+        self.acquire_timeout_sec = _env_float(
+            "TURNSTILE_BROWSER_ACQUIRE_TIMEOUT_SEC", 45.0, 1.0, 300.0
+        )
+        self.warm_timeout_sec = _env_float(
+            "TURNSTILE_POOL_WARM_TIMEOUT_SEC", 90.0, 5.0, 600.0
+        )
+        self.close_timeout_sec = _env_float(
+            "TURNSTILE_CONTEXT_CLOSE_TIMEOUT_SEC", 5.0, 0.5, 30.0
+        )
+        self.max_pending = _env_int(
+            "TURNSTILE_MAX_PENDING",
+            max(self.thread_count + 1, self.thread_count * 2),
+            self.thread_count,
+            256,
+        )
 
         # Initialize useragent and sec_ch_ua attributes
         self.useragent = useragent
@@ -155,6 +213,7 @@ class TurnstileAPIServer:
     def _setup_routes(self) -> None:
         """Set up the application routes."""
         self.app.before_serving(self._startup)
+        self.app.after_serving(self._shutdown_server)
         self.app.route('/turnstile', methods=['GET'])(self.process_turnstile)
         self.app.route('/result', methods=['GET'])(self.get_result)
         # YesCaptcha / CapSolver 兼容协议
@@ -170,10 +229,11 @@ class TurnstileAPIServer:
         """Boot HTTP + DB; optionally warm browsers (or wait for first task)."""
         self.display_welcome()
         self._pool_lock = asyncio.Lock()
+        self._task_lock = asyncio.Lock()
         try:
             await init_db()
             # Periodic result cleanup (independent of browsers)
-            asyncio.create_task(self._periodic_cleanup())
+            self._cleanup_task = asyncio.create_task(self._periodic_cleanup())
 
             if self.lazy_browsers:
                 logger.info(
@@ -184,8 +244,7 @@ class TurnstileAPIServer:
                     self._idle_task = asyncio.create_task(self._idle_reaper())
             else:
                 logger.info("Starting browser initialization (eager)")
-                await self._initialize_browser()
-                self._pool_ready = True
+                await self._warm_pool_bounded()
                 self._last_used = time.time()
                 if self.idle_sec > 0:
                     self._idle_task = asyncio.create_task(self._idle_reaper())
@@ -193,20 +252,46 @@ class TurnstileAPIServer:
             logger.error(f"Failed to start turnstile solver: {str(e)}")
             raise
 
+    async def _shutdown_server(self) -> None:
+        """Cancel background work and close every owned browser on app stop."""
+        if self._task_lock is None:
+            self._task_lock = asyncio.Lock()
+        async with self._task_lock:
+            self._maintenance = True
+        background = [self._idle_task, self._cleanup_task, self._warm_task]
+        for task in list(self._tasks):
+            task.cancel()
+            background.append(task)
+        for task in background:
+            if task is not None and not task.done():
+                task.cancel()
+        pending_background = [task for task in background if task is not None]
+        if pending_background:
+            _done, pending = await asyncio.wait(
+                pending_background,
+                timeout=max(1.0, self.close_timeout_sec * 4.0),
+            )
+            if pending:
+                logger.warning(
+                    f"Shutdown detached {len(pending)} cancellation-resistant task(s)"
+                )
+        self._tasks.clear()
+        if self._pool_lock is None:
+            self._pool_lock = asyncio.Lock()
+        async with self._pool_lock:
+            await self._shutdown_browsers()
+
     async def _initialize_browser(self) -> None:
         """Initialize the browser and create the page pool."""
         # Drain any leftover entries before rebuilding.
+        self._pool_ready = False
         await self._drain_pool_discard()
 
         playwright = None
-        camoufox = None
 
         if self.browser_type in ['chromium', 'chrome', 'msedge']:
             playwright = await async_playwright().start()
             self._playwright = playwright
-        elif self.browser_type == "camoufox":
-            camoufox = AsyncCamoufox(headless=self.headless)
-            self._camoufox = camoufox
 
         browser_configs = []
         for _ in range(self.thread_count):
@@ -242,7 +327,11 @@ class TurnstileAPIServer:
             })
 
         owned = []
+        # Publish the list immediately so a cancelled/failed partial warm-up can
+        # be reclaimed on the next attempt.
+        self._owned_browsers = owned
         for i in range(self.thread_count):
+            slot = i + 1
             config = browser_configs[i]
 
             browser_args = [
@@ -259,19 +348,24 @@ class TurnstileAPIServer:
                     headless=self.headless,
                     args=browser_args
                 )
-            elif self.browser_type == "camoufox" and camoufox:
-                browser = await camoufox.start()
+            elif self.browser_type == "camoufox":
+                manager = AsyncCamoufox(headless=self.headless)
+                self._camoufox_managers[slot] = manager
+                browser = await manager.start()
 
             if browser:
-                item = (i + 1, browser, config)
+                item = (slot, browser, config)
                 owned.append(item)
                 await self.browser_pool.put(item)
 
             if self.debug:
                 logger.info(f"Browser {i + 1} initialized successfully with {config['browser_name']} {config['browser_version']}")
 
-        self._owned_browsers = owned
+        if not owned:
+            raise RuntimeError("browser pool warm-up produced no usable browsers")
         self._pool_ready = True
+        self._degraded = False
+        self._pool_rebuilds += 1
         self._last_used = time.time()
         logger.info(f"Browser pool initialized with {self.browser_pool.qsize()} browsers")
 
@@ -288,8 +382,8 @@ class TurnstileAPIServer:
                 logger.debug(f"Browser {i+1} User-Agent: {config['useragent']}")
                 logger.debug(f"Browser {i+1} Sec-CH-UA: {config['sec_ch_ua']}")
 
-    async def _drain_pool_discard(self) -> None:
-        """Empty the asyncio queue without closing browsers (caller closes)."""
+    def _drain_pool_discard_nowait(self) -> None:
+        """Synchronously empty the queue while pool state is being detached."""
         while True:
             try:
                 self.browser_pool.get_nowait()
@@ -298,8 +392,25 @@ class TurnstileAPIServer:
             except Exception:
                 break
 
+    async def _drain_pool_discard(self) -> None:
+        """Empty the asyncio queue without closing browsers (caller closes)."""
+        self._drain_pool_discard_nowait()
+
+    def _track_resource_cleanup(self, task: asyncio.Future) -> None:
+        """Keep detached cleanup alive and always consume its exception."""
+        self._resource_cleanup_tasks.add(task)
+
+        def done_callback(done: asyncio.Future) -> None:
+            self._resource_cleanup_tasks.discard(done)
+            try:
+                done.exception()
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        task.add_done_callback(done_callback)
+
     async def _close_maybe_async(self, obj, *method_names: str, label: str = "resource") -> bool:
-        """Best-effort close helper for browser/driver objects."""
+        """Best-effort close helper with a hard caller-side deadline."""
         if obj is None:
             return False
         for meth_name in method_names:
@@ -311,8 +422,26 @@ class TurnstileAPIServer:
                     result = meth(None, None, None)
                 else:
                     result = meth()
-                if asyncio.iscoroutine(result):
-                    await asyncio.wait_for(result, timeout=8.0)
+                if asyncio.isfuture(result) or asyncio.iscoroutine(result):
+                    close_task = asyncio.ensure_future(result)
+                    self._track_resource_cleanup(close_task)
+                    try:
+                        done, _pending = await asyncio.wait(
+                            {close_task}, timeout=self.close_timeout_sec
+                        )
+                    except asyncio.CancelledError:
+                        close_task.cancel()
+                        raise
+                    if close_task not in done:
+                        close_task.cancel()
+                        if self.debug:
+                            logger.warning(f"{label}: {meth_name} timed out")
+                        return False
+                    if close_task.cancelled():
+                        if self.debug:
+                            logger.warning(f"{label}: {meth_name} cancelled itself")
+                        return False
+                    close_task.result()
                 logger.debug(f"{label}: {meth_name} ok")
                 return True
             except Exception as e:
@@ -331,10 +460,15 @@ class TurnstileAPIServer:
             import signal
             import os as _os
 
-            # Prefer process group kill when available.
+            # Only signal a separate child process group. Playwright commonly
+            # shares our process group; killpg() there would kill the service.
             try:
                 pgid = _os.getpgid(int(pid))
-                _os.killpg(pgid, signal.SIGTERM)
+                own_pgid = _os.getpgrp()
+                if pgid and pgid != own_pgid:
+                    _os.killpg(pgid, signal.SIGTERM)
+                else:
+                    _os.kill(int(pid), signal.SIGTERM)
             except Exception:
                 try:
                     _os.kill(int(pid), signal.SIGTERM)
@@ -345,7 +479,11 @@ class TurnstileAPIServer:
                 time.sleep(0.05)
                 try:
                     pgid = _os.getpgid(int(pid))
-                    _os.killpg(pgid, signal.SIGKILL)
+                    own_pgid = _os.getpgrp()
+                    if pgid and pgid != own_pgid:
+                        _os.killpg(pgid, signal.SIGKILL)
+                    else:
+                        _os.kill(int(pid), signal.SIGKILL)
                 except Exception:
                     try:
                         _os.kill(int(pid), signal.SIGKILL)
@@ -381,76 +519,245 @@ class TurnstileAPIServer:
                         logger.debug(f"{label}: force-killed nested {attr}.{nested_attr}")
                     return
 
-    async def _shutdown_browsers(self) -> None:
-        """Close every browser and release Playwright/Camoufox drivers."""
-        items = list(self._owned_browsers or [])
-        self._owned_browsers = []
-        await self._drain_pool_discard()
+    async def _retire_browser_slot(self, index: int, browser, reason: str) -> None:
+        """Remove one broken slot and release its per-slot driver manager."""
+        self._last_error = str(reason or "browser slot retired")[:500]
+        self._degraded = True
 
+        # Detach this exact generation before the first await. A replacement
+        # pool may reuse ``index`` while the old browser is still closing; an
+        # index-only pop after that await would close the replacement manager
+        # and leave a connected-looking poison browser in the queue.
+        owned = list(self._owned_browsers or [])
+        owns_generation = any(
+            item[0] == index and item[1] is browser for item in owned
+        )
+        manager = None
+        if owns_generation:
+            self._owned_browsers = [
+                item
+                for item in owned
+                if not (item[0] == index and item[1] is browser)
+            ]
+            manager = self._camoufox_managers.get(index)
+            if manager is not None and self._camoufox_managers.get(index) is manager:
+                self._camoufox_managers.pop(index, None)
+            self._pool_ready = bool(self._owned_browsers)
+
+        cleanup_task = asyncio.create_task(
+            self._close_retired_slot_resources(index, browser, manager, reason)
+        )
+        self._track_resource_cleanup(cleanup_task)
+        await asyncio.shield(cleanup_task)
+
+    async def _close_retired_slot_resources(
+        self, index: int, browser, manager, reason: str
+    ) -> None:
+        """Finish one detached slot cleanup even if its solve task is cancelled."""
+        closed = await self._close_maybe_async(
+            browser, "close", "aclose", label=f"Browser {index}"
+        )
+        if not closed:
+            await self._force_kill_browser(browser, index=index)
+        if manager is not None:
+            await self._close_maybe_async(
+                manager,
+                "aclose",
+                "close",
+                "__aexit__",
+                label=f"Camoufox {index}",
+            )
+        logger.warning(f"Browser {index} retired: {reason}")
+
+    async def _release_browser_lease(
+        self,
+        index: int,
+        browser,
+        browser_config: dict,
+        context,
+        *,
+        reusable: bool,
+    ) -> None:
+        """Bound cleanup and either return a healthy slot or retire it."""
+        healthy = bool(reusable)
+        if context is not None:
+            context_closed = await self._close_maybe_async(
+                context, "close", label=f"Context {index}"
+            )
+            if not context_closed:
+                healthy = False
+                self._last_error = f"context close failed for slot {index}"
+                logger.warning(self._last_error)
+        try:
+            if hasattr(browser, "is_connected") and not browser.is_connected():
+                healthy = False
+        except Exception:
+            healthy = False
+
+        try:
+            owns_generation = any(
+                item[0] == index and item[1] is browser
+                for item in (self._owned_browsers or [])
+            )
+            if healthy and self._pool_ready and owns_generation:
+                self.browser_pool.put_nowait((index, browser, browser_config))
+                if self.debug:
+                    logger.debug(f"Browser {index}: returned to pool")
+            else:
+                await self._retire_browser_slot(
+                    index, browser, self._last_error or "browser disconnected"
+                )
+        except asyncio.QueueFull:
+            await self._retire_browser_slot(index, browser, "duplicate/full pool return")
+        finally:
+            self._checked_out = max(0, self._checked_out - 1)
+
+    async def _close_browser_snapshot(self, items, managers, playwright) -> None:
+        """Close one detached pool generation without touching live pool state."""
         for index, browser, _config in items:
             closed = await self._close_maybe_async(
                 browser, "close", "aclose", label=f"Browser {index}"
             )
             if not closed:
                 await self._force_kill_browser(browser, index=index)
-            else:
-                # Even after close(), Camoufox occasionally leaves zombie children.
-                # Best-effort hard cleanup when process handle is still visible.
-                try:
-                    await self._force_kill_browser(browser, index=index)
-                except Exception:
-                    pass
+            manager = managers.pop(index, None)
+            if manager is not None:
+                await self._close_maybe_async(
+                    manager,
+                    "aclose",
+                    "close",
+                    "__aexit__",
+                    label=f"Camoufox {index}",
+                )
             if self.debug:
                 logger.debug(f"Browser {index}: closed")
 
-        if self._playwright is not None:
-            try:
-                await asyncio.wait_for(self._playwright.stop(), timeout=8.0)
-            except Exception as e:
-                if self.debug:
-                    logger.warning(f"Playwright stop failed: {e}")
-            self._playwright = None
-
-        if self._camoufox is not None:
-            # AsyncCamoufox may expose aclose / __aexit__; best-effort.
+        if playwright is not None:
             await self._close_maybe_async(
-                self._camoufox, "aclose", "close", "__aexit__", label="Camoufox"
+                playwright, "stop", label="Playwright"
             )
-            self._camoufox = None
 
-        # Idle reclaim must not keep a stuck counter forever.
-        # If a solve task crashed without finally, _in_flight could block all future reclaim.
-        if self._in_flight != 0:
-            logger.warning(
-                f"Resetting leaked in-flight counter during reclaim: was {self._in_flight}"
+        # Also close managers whose browser failed before it entered `owned`.
+        for index, manager in managers.items():
+            await self._close_maybe_async(
+                manager,
+                "aclose",
+                "close",
+                "__aexit__",
+                label=f"Camoufox {index}",
             )
-            self._in_flight = 0
+
+        logger.info("Detached browser pool cleanup finished")
+
+    async def _shutdown_browsers(self) -> None:
+        """Detach a pool generation and let shielded bounded cleanup finish."""
+        # No await is allowed before the cleanup task owns these references.
+        items = list(self._owned_browsers or [])
+        managers = dict(self._camoufox_managers)
+        playwright = self._playwright
+        self._owned_browsers = []
+        self._camoufox_managers.clear()
+        self._playwright = None
+        self._drain_pool_discard_nowait()
 
         self._pool_ready = False
+        self._degraded = False
         # Keep last_used as historical activity; do not bump it here or reclaim loops thrash.
         logger.info("Browser pool reclaimed (idle / rebuild)")
+
+        cleanup_task = asyncio.create_task(
+            self._close_browser_snapshot(items, managers, playwright)
+        )
+        self._track_resource_cleanup(cleanup_task)
+        await asyncio.shield(cleanup_task)
+
+    def _on_warm_done(self, task: asyncio.Task) -> None:
+        """Release the shared warm generation and consume its exception."""
+        if self._warm_task is task:
+            self._warm_task = None
+        try:
+            task.exception()
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    async def _rebuild_pool_generation(self) -> None:
+        """Own one complete shutdown + initialize generation."""
+        try:
+            if (
+                self._pool_ready
+                or self._owned_browsers
+                or self._playwright
+                or self._camoufox_managers
+            ):
+                await self._shutdown_browsers()
+            await self._initialize_browser()
+            # A browser launcher may suppress CancelledError. Never publish that
+            # late generation after its caller already observed a warm timeout.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise asyncio.CancelledError
+        except BaseException:
+            try:
+                await self._shutdown_browsers()
+            except BaseException as cleanup_exc:
+                logger.warning(f"Warm-up rollback cleanup failed: {cleanup_exc}")
+            raise
+
+    async def _warm_pool_bounded(self) -> None:
+        """Wait a bounded time for the one shared pool warm generation."""
+        task = self._warm_task
+        if task is None or task.done():
+            task = asyncio.create_task(self._rebuild_pool_generation())
+            self._warm_task = task
+            task.add_done_callback(self._on_warm_done)
+
+        try:
+            done, _pending = await asyncio.wait(
+                {task}, timeout=self.warm_timeout_sec
+            )
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if task not in done:
+            task.cancel()
+            raise asyncio.TimeoutError(
+                f"browser pool warm-up exceeded {self.warm_timeout_sec:.1f}s"
+            )
+        if task.cancelled():
+            raise RuntimeError("browser pool warm-up was cancelled")
+        task.result()
 
     async def _ensure_pool(self) -> None:
         """Make sure the browser pool is warm before solving."""
         self._last_used = time.time()
-        if self._pool_ready and self.browser_pool.qsize() > 0:
+        warming = self._warm_task is not None and not self._warm_task.done()
+        if self._pool_ready and self.browser_pool.qsize() > 0 and not warming:
             return
         if self._pool_lock is None:
             self._pool_lock = asyncio.Lock()
         async with self._pool_lock:
             self._last_used = time.time()
-            if self._pool_ready and self.browser_pool.qsize() > 0:
+            warming = self._warm_task is not None and not self._warm_task.done()
+            if self._pool_ready and self.browser_pool.qsize() > 0 and not warming:
                 return
             # Rebuild if never ready, or all instances were dropped/disconnected.
-            if self._pool_ready and self.browser_pool.empty() and self._in_flight > 0:
+            if (
+                not warming
+                and self._pool_ready
+                and self.browser_pool.empty()
+                and self._checked_out > 0
+            ):
                 # All browsers currently checked out — nothing to warm.
                 return
             logger.info(
                 f"Warming browser pool (thread={self.thread_count}, type={self.browser_type})"
             )
-            if self._pool_ready or self._owned_browsers or self._playwright or self._camoufox:
-                await self._shutdown_browsers()
-            await self._initialize_browser()
+            try:
+                await self._warm_pool_bounded()
+            except Exception as exc:
+                self._last_error = f"browser pool warm-up failed: {exc}"[:500]
+                self._pool_ready = False
+                raise
 
     async def _idle_reaper(self) -> None:
         """Close browsers after TURNSTILE_IDLE_SEC with no captcha activity."""
@@ -472,25 +779,16 @@ class TurnstileAPIServer:
                     stuck_since = 0.0
                     continue
 
-                # Guard against leaked in-flight counters: if we have been idle longer
-                # than 2x idle window and still see in-flight > 0, force reclaim.
-                if self._in_flight > 0:
-                    if stuck_since <= 0:
-                        stuck_since = time.time()
-                    stuck_for = time.time() - stuck_since
-                    if stuck_for < max(self.idle_sec * 2.0, 120.0):
-                        if self.debug:
-                            logger.debug(
-                                f"Idle reaper waiting: in_flight={self._in_flight}, "
-                                f"idle={idle_for:.0f}s, stuck={stuck_for:.0f}s"
-                            )
-                        continue
-                    logger.warning(
-                        f"Idle reaper force-reclaim: in_flight stuck at {self._in_flight} "
-                        f"for {stuck_for:.0f}s (idle={idle_for:.0f}s)"
-                    )
-                else:
-                    stuck_since = 0.0
+                # Task deadlines own stuck-work recovery. Reclaiming a leased
+                # browser here races its finally block and strands queue waiters.
+                if self._in_flight > 0 or self._checked_out > 0:
+                    if self.debug:
+                        logger.debug(
+                            f"Idle reaper waiting: in_flight={self._in_flight}, "
+                            f"checked_out={self._checked_out}, idle={idle_for:.0f}s"
+                        )
+                    continue
+                stuck_since = 0.0
 
                 if self._pool_lock is None:
                     self._pool_lock = asyncio.Lock()
@@ -498,7 +796,7 @@ class TurnstileAPIServer:
                     idle_for = time.time() - (self._last_used or 0.0)
                     if idle_for < self.idle_sec:
                         continue
-                    if self._in_flight > 0 and idle_for < max(self.idle_sec * 2.0, 120.0):
+                    if self._in_flight > 0 or self._checked_out > 0:
                         continue
                     owned_n = len(self._owned_browsers or [])
                     qsize = self.browser_pool.qsize()
@@ -978,6 +1276,7 @@ class TurnstileAPIServer:
         browser = None
         browser_config = None
         acquired = False
+        reusable = True
 
         # Mark in-flight before warm-up so the idle reaper cannot reclaim mid-acquire.
         # Always pair with the outer finally decrement — never leave this sticky.
@@ -986,20 +1285,23 @@ class TurnstileAPIServer:
             try:
                 await self._ensure_pool()
                 self._last_used = time.time()
-                index, browser, browser_config = await self.browser_pool.get()
+                index, browser, browser_config = await asyncio.wait_for(
+                    self.browser_pool.get(), timeout=self.acquire_timeout_sec
+                )
                 acquired = True
+                self._checked_out += 1
                 self._last_used = time.time()
             except Exception as e:
+                self._last_error = f"failed to acquire browser: {e}"[:500]
                 logger.error(f"Failed to acquire browser from pool: {e}")
                 await save_result(task_id, "turnstile", {"value": "CAPTCHA_FAIL", "elapsed_time": 0, "error": str(e)})
                 return
 
             try:
                 if hasattr(browser, 'is_connected') and not browser.is_connected():
+                    reusable = False
                     if self.debug:
                         logger.warning(f"Browser {index}: Browser disconnected, skipping")
-                    await self.browser_pool.put((index, browser, browser_config))
-                    acquired = False
                     await save_result(task_id, "turnstile", {"value": "CAPTCHA_FAIL", "elapsed_time": 0, "error": "browser_disconnected"})
                     return
             except Exception as e:
@@ -1176,33 +1478,34 @@ class TurnstileAPIServer:
                 if self.debug:
                     logger.debug(f"Browser {index}: Closing browser context and cleaning up")
 
-                if context is not None:
-                    try:
-                        await context.close()
-                        if self.debug:
-                            logger.debug(f"Browser {index}: Context closed successfully")
-                    except Exception as e:
-                        if self.debug:
-                            logger.warning(f"Browser {index}: Error closing context: {str(e)}")
-
-                try:
-                    if acquired and browser is not None and index is not None:
-                        connected = True
-                        try:
-                            if hasattr(browser, 'is_connected'):
-                                connected = bool(browser.is_connected())
-                        except Exception:
-                            connected = True
-                        if connected:
-                            await self.browser_pool.put((index, browser, browser_config))
-                            if self.debug:
-                                logger.debug(f"Browser {index}: Browser returned to pool")
-                        elif self.debug:
-                            logger.warning(f"Browser {index}: Browser disconnected, not returning to pool")
-                except Exception as e:
-                    if self.debug:
-                        logger.warning(f"Browser {index}: Error returning browser to pool: {str(e)}")
+                if acquired and browser is not None and index is not None:
+                    await self._release_browser_lease(
+                        index,
+                        browser,
+                        browser_config or {},
+                        context,
+                        reusable=reusable,
+                    )
+                    acquired = False
+                    context = None
+        except BaseException:
+            # Setup errors and deadline cancellation mean the slot may be stuck.
+            reusable = False
+            raise
         finally:
+            # Setup failures used to bypass the inner cleanup block entirely,
+            # leaking one queue slot per failure until every request hung.
+            if acquired and browser is not None and index is not None:
+                try:
+                    await self._release_browser_lease(
+                        index,
+                        browser,
+                        browser_config or {},
+                        context,
+                        reusable=reusable,
+                    )
+                except Exception as cleanup_exc:
+                    self._last_error = f"lease cleanup failed: {cleanup_exc}"[:500]
             # Always release in-flight even on early return / unexpected exception.
             if self._in_flight > 0:
                 self._in_flight -= 1
@@ -1226,6 +1529,59 @@ class TurnstileAPIServer:
             }
         return None
 
+    async def _run_turnstile_task(
+        self,
+        task_id: str,
+        url: str,
+        sitekey: str,
+        action: Optional[str],
+        cdata: Optional[str],
+    ) -> None:
+        """Run one solve under a hard wall-clock deadline and persist failures."""
+        try:
+            await asyncio.wait_for(
+                self._solve_turnstile(task_id, url, sitekey, action, cdata),
+                timeout=self.task_timeout_sec,
+            )
+        except asyncio.TimeoutError:
+            self._timeouts += 1
+            self._last_error = (
+                f"task {task_id} exceeded {self.task_timeout_sec:.1f}s deadline"
+            )
+            logger.error(self._last_error)
+            await save_failure_if_pending(
+                task_id,
+                "turnstile",
+                {
+                    "value": "CAPTCHA_FAIL",
+                    "elapsed_time": self.task_timeout_sec,
+                    "error": "task_timeout",
+                },
+            )
+        except asyncio.CancelledError:
+            await save_failure_if_pending(
+                task_id,
+                "turnstile",
+                {"value": "CAPTCHA_FAIL", "error": "task_cancelled"},
+            )
+            raise
+        except Exception as exc:
+            self._last_error = f"task {task_id} failed: {exc}"[:500]
+            logger.error(self._last_error)
+            await save_failure_if_pending(
+                task_id,
+                "turnstile",
+                {"value": "CAPTCHA_FAIL", "error": str(exc)[:500]},
+            )
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        """Drop the strong task reference and consume its exception."""
+        self._tasks.pop(task, None)
+        try:
+            task.exception()
+        except (asyncio.CancelledError, Exception):
+            pass
+
     async def _enqueue_turnstile(
         self,
         url: str,
@@ -1241,36 +1597,57 @@ class TurnstileAPIServer:
                 "errorDescription": "Both 'url' and 'sitekey' are required"
             }
 
-        task_id = str(uuid.uuid4())
-        await save_result(task_id, "turnstile", {
-            "status": "CAPTCHA_NOT_READY",
-            "createTime": int(time.time()),
-            "url": url,
-            "sitekey": sitekey,
-            "action": action,
-            "cdata": cdata
-        })
+        if self._task_lock is None:
+            self._task_lock = asyncio.Lock()
+        async with self._task_lock:
+            if self._maintenance:
+                return None, {
+                    "errorId": 1,
+                    "errorCode": "ERROR_NO_SLOT_AVAILABLE",
+                    "errorDescription": "Solver maintenance in progress; retry with backoff",
+                }
+            if len(self._tasks) >= self.max_pending:
+                return None, {
+                    "errorId": 1,
+                    "errorCode": "ERROR_NO_SLOT_AVAILABLE",
+                    "errorDescription": (
+                        f"Solver queue full ({len(self._tasks)}/{self.max_pending}); "
+                        "retry with backoff"
+                    ),
+                }
 
-        try:
-            asyncio.create_task(
-                self._solve_turnstile(
-                    task_id=task_id,
-                    url=url,
-                    sitekey=sitekey,
-                    action=action,
-                    cdata=cdata,
+            task_id = str(uuid.uuid4())
+            await save_result(task_id, "turnstile", {
+                "status": "CAPTCHA_NOT_READY",
+                "createTime": time.time(),
+                "url": url,
+                "sitekey": sitekey,
+                "action": action,
+                "cdata": cdata
+            })
+
+            try:
+                task = asyncio.create_task(
+                    self._run_turnstile_task(
+                        task_id=task_id,
+                        url=url,
+                        sitekey=sitekey,
+                        action=action,
+                        cdata=cdata,
+                    )
                 )
-            )
-            if self.debug:
-                logger.debug(f"Request completed with taskid {task_id}.")
-            return task_id, None
-        except Exception as e:
-            logger.error(f"Unexpected error processing request: {str(e)}")
-            return None, {
-                "errorId": 1,
-                "errorCode": "ERROR_UNKNOWN",
-                "errorDescription": str(e)
-            }
+                self._tasks[task] = (task_id, time.time())
+                task.add_done_callback(self._on_task_done)
+                if self.debug:
+                    logger.debug(f"Request completed with taskid {task_id}.")
+                return task_id, None
+            except Exception as e:
+                logger.error(f"Unexpected error processing request: {str(e)}")
+                return None, {
+                    "errorId": 1,
+                    "errorCode": "ERROR_UNKNOWN",
+                    "errorDescription": str(e)
+                }
 
     def _format_task_result(self, task_id: str, result) -> dict:
         """统一格式化任务结果（兼容 YesCaptcha）。"""
@@ -1291,10 +1668,11 @@ class TurnstileAPIServer:
             }
 
         if isinstance(result, dict) and result.get("value") == "CAPTCHA_FAIL":
+            detail = str(result.get("error") or "Workers could not solve the Captcha")
             return {
                 "errorId": 1,
                 "errorCode": "ERROR_CAPTCHA_UNSOLVABLE",
-                "errorDescription": "Workers could not solve the Captcha"
+                "errorDescription": detail[:500]
             }
 
         if isinstance(result, dict) and result.get("value") and result.get("value") != "CAPTCHA_FAIL":
@@ -1417,39 +1795,115 @@ class TurnstileAPIServer:
         idle_for = None
         if self._last_used:
             idle_for = round(time.time() - self._last_used, 1)
+        now = time.time()
+        task_ages = [max(0.0, now - started) for _tid, started in self._tasks.values()]
+        oldest_task_age = round(max(task_ages), 1) if task_ages else None
+        owned = len(self._owned_browsers or [])
+        queue_size = self.browser_pool.qsize()
+        pending = len(self._tasks)
+        warming = self._warm_task is not None and not self._warm_task.done()
+        stalled = bool(
+            (self._pool_ready and owned > 0 and queue_size == 0 and self._checked_out == 0)
+            or (
+                oldest_task_age is not None
+                and oldest_task_age > self.task_timeout_sec + self.close_timeout_sec
+            )
+        )
+        ready = bool(
+            not self._maintenance
+            and not warming
+            and not stalled
+            and pending < self.max_pending
+        )
         return jsonify({
             "ok": True,
+            "ready": ready,
+            "stalled": stalled,
+            "degraded": bool(self._degraded),
+            "maintenance": bool(self._maintenance),
+            "warming": warming,
             "lazy": bool(self.lazy_browsers),
             "idle_sec": self.idle_sec,
             "pool_ready": bool(self._pool_ready),
             "thread": self.thread_count,
             "browser_type": self.browser_type,
-            "queue": self.browser_pool.qsize(),
-            "owned": len(self._owned_browsers or []),
+            "queue": queue_size,
+            "owned": owned,
+            "checked_out": int(self._checked_out or 0),
             "in_flight": int(self._in_flight or 0),
+            "pending": pending,
+            "queued": max(0, pending - int(self._checked_out or 0)),
+            "max_pending": self.max_pending,
+            "oldest_task_age_sec": oldest_task_age,
+            "task_timeout_sec": self.task_timeout_sec,
+            "acquire_timeout_sec": self.acquire_timeout_sec,
+            "timeouts": self._timeouts,
+            "pool_rebuilds": self._pool_rebuilds,
+            "last_error": self._last_error,
             "idle_for_sec": idle_for,
         }), 200
 
     async def reclaim(self):
         """Force reclaim browser pool (manual memory drop)."""
-        if self._pool_lock is None:
-            self._pool_lock = asyncio.Lock()
-        async with self._pool_lock:
-            owned = len(self._owned_browsers or [])
-            qsize = self.browser_pool.qsize()
-            in_flight = int(self._in_flight or 0)
-            await self._shutdown_browsers()
-        return jsonify({
-            "ok": True,
-            "reclaimed": True,
-            "owned_before": owned,
-            "queue_before": qsize,
-            "in_flight_before": in_flight,
-            "pool_ready": bool(self._pool_ready),
-            "owned": len(self._owned_browsers or []),
-            "queue": self.browser_pool.qsize(),
-            "in_flight": int(self._in_flight or 0),
-        }), 200
+        force = str(request.args.get("force") or "").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        if self._task_lock is None:
+            self._task_lock = asyncio.Lock()
+        async with self._task_lock:
+            if self._maintenance:
+                return jsonify({
+                    "ok": False,
+                    "error": "solver maintenance already in progress",
+                }), 409
+            warming = self._warm_task is not None and not self._warm_task.done()
+            if (self._tasks or warming) and not force:
+                return jsonify({
+                    "ok": False,
+                    "error": "solver busy; retry when pending=0 or pass force=1",
+                    "pending": len(self._tasks),
+                    "checked_out": self._checked_out,
+                    "warming": warming,
+                }), 409
+            self._maintenance = True
+            active = list(self._tasks) if force else []
+            if force and warming and self._warm_task not in active:
+                active.append(self._warm_task)
+
+        try:
+            for task in active:
+                task.cancel()
+            if active:
+                _done, pending_cancel = await asyncio.wait(
+                    active,
+                    timeout=max(1.0, self.close_timeout_sec * 4.0),
+                )
+                if pending_cancel:
+                    logger.warning(
+                        f"Reclaim detached {len(pending_cancel)} cancellation-resistant task(s)"
+                    )
+            if self._pool_lock is None:
+                self._pool_lock = asyncio.Lock()
+            async with self._pool_lock:
+                owned = len(self._owned_browsers or [])
+                qsize = self.browser_pool.qsize()
+                in_flight = int(self._in_flight or 0)
+                await self._shutdown_browsers()
+            return jsonify({
+                "ok": True,
+                "reclaimed": True,
+                "owned_before": owned,
+                "queue_before": qsize,
+                "in_flight_before": in_flight,
+                "pool_ready": bool(self._pool_ready),
+                "owned": len(self._owned_browsers or []),
+                "queue": self.browser_pool.qsize(),
+                "checked_out": int(self._checked_out or 0),
+                "in_flight": int(self._in_flight or 0),
+            }), 200
+        finally:
+            async with self._task_lock:
+                self._maintenance = False
 
     @staticmethod
     async def index():

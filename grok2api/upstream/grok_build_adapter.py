@@ -24,18 +24,36 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 # This file lives at grok2api/upstream/; repo root is two levels up.
 ROOT = Path(__file__).resolve().parents[2]
 GBA = ROOT / "grok-build-auth"
 DATA_DIR = ROOT / "data"
 REGISTER_SSO_DIR = DATA_DIR / "register_sso"
-ADAPTER_BUILD = "v1.9.93-reg-sso-pg-verify"
+ADAPTER_BUILD = "v2.0.1-reg-stall-guard"
 # Newly registered accounts often need a short settle window before probe.
-REGISTER_PROBE_DELAY_SEC = float(
-    os.environ.get("GROK2API_REG_PROBE_DELAY_SEC", "30") or 30
-)
+# This is an immutable process-start default. Each admitted registration freezes
+# its own value so concurrent requests cannot redirect an already-running job.
+try:
+    REGISTER_PROBE_DELAY_SEC = max(
+        0.0,
+        min(
+            600.0,
+            float(os.environ.get("GROK2API_REG_PROBE_DELAY_SEC", "30") or 30),
+        ),
+    )
+except (TypeError, ValueError, OverflowError):
+    REGISTER_PROBE_DELAY_SEC = 30.0
+
+
+def _normalize_probe_delay(value: Any | None) -> float:
+    """Freeze one bounded post-import probe delay at job admission."""
+    seed = REGISTER_PROBE_DELAY_SEC if value is None else value
+    try:
+        return max(0.0, min(600.0, float(seed)))
+    except (TypeError, ValueError, OverflowError):
+        return float(REGISTER_PROBE_DELAY_SEC)
 
 YESCAPTCHA_KEY = (
     os.environ.get("GROK2API_YESCAPTCHA_KEY")
@@ -58,6 +76,8 @@ LOCAL_SOLVER_URL = (
     or os.environ.get("YESCAPTCHA_ENDPOINT")
     or "http://127.0.0.1:5072"
 ).strip().rstrip("/")
+_LOCAL_CAPTCHA_ENDPOINT = "http://127.0.0.1:5072"
+_DEFAULT_YESCAPTCHA_ENDPOINT = "https://api.yescaptcha.com"
 
 # Hard cap for multi-thread registration concurrency only (YesCaptcha + xAI rate limits).
 # Batch count is intentionally uncapped — only concurrency bounds parallelism.
@@ -85,6 +105,21 @@ _active_batch_runners: dict[str, bool] = {}
 # Local captcha solver is process-local and can collapse under fan-out; serialize
 # the createTask/getTaskResult handshake across registration workers.
 _local_captcha_lock = threading.RLock()
+_local_captcha_waiters_lock = threading.Lock()
+_local_captcha_waiters = 0
+try:
+    LOCAL_CAPTCHA_QUEUE_TIMEOUT_SEC = max(
+        30.0,
+        min(
+            1800.0,
+            float(
+                os.environ.get("GROK2API_LOCAL_CAPTCHA_QUEUE_TIMEOUT_SEC", "240")
+                or 240
+            ),
+        ),
+    )
+except (TypeError, ValueError):
+    LOCAL_CAPTCHA_QUEUE_TIMEOUT_SEC = 240.0
 # Cross-batch in-flight registration jobs (3 open batches * 8 workers used to
 # stampede local Camoufox + xAI device-flow). Cap total concurrent registrations.
 try:
@@ -250,6 +285,21 @@ def _reg_redis() -> bool:
         return False
 
 
+def _reg_redis_configured() -> bool:
+    """Return whether registration coordination is expected to use Redis.
+
+    Unlike `_reg_redis()`, this stays true during a transient outage. Runner
+    ownership must fail closed in that case instead of silently degrading to a
+    process-local lock and double-spawning a batch on another replica.
+    """
+    try:
+        from grok2api.store.redis_client import redis_url
+
+        return bool(redis_url())
+    except Exception:
+        return False
+
+
 def _batch_runner_lock_key(batch_id: str) -> str:
     try:
         from grok2api.store.redis_client import key
@@ -273,7 +323,7 @@ def _try_acquire_batch_runner(batch_id: str) -> tuple[bool, str | None]:
             return False, None
         _active_batch_runners[bid] = True
     token = f"{uuid.uuid4().hex}|{os.getpid()}|{_now():.0f}"
-    if _reg_redis():
+    if _reg_redis_configured():
         try:
             from grok2api.store.redis_client import set_nx_ex, worker_id
 
@@ -283,21 +333,31 @@ def _try_acquire_batch_runner(batch_id: str) -> tuple[bool, str | None]:
                 with _lock:
                     _active_batch_runners.pop(bid, None)
                 return False, None
-        except Exception:
-            # Fall through to local-only claim.
-            pass
+        except Exception as exc:
+            with _lock:
+                _active_batch_runners.pop(bid, None)
+            print(f"[registration] runner lock acquire failed closed for {bid}: {exc}")
+            return False, None
     return True, token
 
 
-def _renew_batch_runner(batch_id: str, token: str | None) -> None:
-    if not token or not _reg_redis():
-        return
+def _renew_batch_runner(batch_id: str, token: str | None) -> bool:
+    """Renew runner ownership, returning false as soon as fencing is lost."""
+    if not token:
+        return False
+    if not _reg_redis_configured():
+        return True
     try:
         from grok2api.store.redis_client import renew_if_owner
 
-        renew_if_owner(_batch_runner_lock_key(batch_id), token, REG_BATCH_RUNNER_LOCK_TTL)
-    except Exception:
-        pass
+        return bool(
+            renew_if_owner(
+                _batch_runner_lock_key(batch_id), token, REG_BATCH_RUNNER_LOCK_TTL
+            )
+        )
+    except Exception as exc:
+        print(f"[registration] runner lock renew failed for {batch_id}: {exc}")
+        return False
 
 
 def _release_batch_runner(batch_id: str, token: str | None) -> None:
@@ -316,6 +376,7 @@ def _release_batch_runner(batch_id: str, token: str | None) -> None:
 def _snapshot_reg_config(
     *,
     captcha_provider: str,
+    captcha_endpoint: str,
     yescaptcha_key: str,
     proxy: str,
     moemail_api_key: str | None,
@@ -325,11 +386,13 @@ def _snapshot_reg_config(
     expiry_ms: int | None,
     concurrency: int,
     stagger_ms: int,
+    probe_delay_sec: float | int | None,
     mail_provider: str | None = None,
 ) -> dict[str, Any]:
     """Config snapshot kept with the in-memory/Redis batch while it is running."""
     return {
         "captcha_provider": captcha_provider,
+        "captcha_endpoint": captcha_endpoint,
         "yescaptcha_key": yescaptcha_key if captcha_provider == "yescaptcha" else "",
         "proxy": proxy or "",
         "moemail_api_key": moemail_api_key or "",
@@ -339,7 +402,10 @@ def _snapshot_reg_config(
         "expiry_ms": expiry_ms,
         "concurrency": concurrency,
         "stagger_ms": stagger_ms,
-        "local_solver_url": "http://127.0.0.1:5072",
+        "probe_delay_sec": _normalize_probe_delay(probe_delay_sec),
+        "local_solver_url": (
+            captcha_endpoint if captcha_provider == "local" else ""
+        ),
         "mail_provider": (mail_provider or "moemail").strip().lower() or "moemail",
     }
 
@@ -376,6 +442,35 @@ def _session_cancel_requested(sess: dict[str, Any] | None) -> bool:
     return _is_cancel_status(sess.get("status"))
 
 
+def _is_retryable_orphan_session(sess: Mapping[str, Any] | None) -> bool:
+    """Return whether an error row is an abandoned attempt, not a used slot."""
+    if not isinstance(sess, Mapping):
+        return False
+    status = str(sess.get("status") or "").strip().lower()
+    if status not in {
+        "error",
+        "failed",
+        "expired",
+        "protocol_error",
+        "protocol_blocked",
+    }:
+        return False
+    if bool(
+        sess.get("retryable_orphan")
+        or (sess.get("retryable") and sess.get("orphaned"))
+    ):
+        return True
+
+    # Backward compatibility for rows reclaimed before the durable orphan
+    # flags were introduced.  Without this, an upgrade can still count those
+    # historical attempts as terminal and resume too few logical slots.
+    for field in ("error", "message"):
+        marker = str(sess.get(field) or "").strip().lower()
+        if marker.startswith("reclaimed orphan session"):
+            return True
+    return False
+
+
 def _mirror_reg_sess(sid: str, sess: dict[str, Any] | None) -> None:
     if not _reg_redis() or not sid:
         return
@@ -396,15 +491,29 @@ def _mirror_reg_sess(sid: str, sess: dict[str, Any] | None) -> None:
         pass
 
 
-def _mirror_reg_batch(batch_id: str, batch: dict[str, Any] | None) -> None:
-    if not _reg_redis() or not batch_id or batch is None:
-        return
+def _mirror_reg_batch(
+    batch_id: str,
+    batch: dict[str, Any] | None,
+    *,
+    allow_state_reset: bool = False,
+) -> bool:
+    if not batch_id or batch is None:
+        return False
+    if not _reg_redis():
+        # File/single-process mode has no remote generation to synchronize.
+        return True
     try:
         from grok2api.store import sessions_redis
 
-        sessions_redis.reg_batch_put(batch_id, batch)
+        return bool(
+            sessions_redis.reg_batch_put(
+                batch_id,
+                batch,
+                allow_state_reset=allow_state_reset,
+            )
+        )
     except Exception:
-        pass
+        return False
 
 
 def _record_register_task(
@@ -598,11 +707,20 @@ def _load_reg_batch(batch_id: str) -> dict[str, Any] | None:
 
 def _clean_old_sessions() -> None:
     cutoff = _now() - 6 * 3600
-    for sid in list(_sessions.keys()):
-        sess = _sessions.get(sid) or {}
-        if float(sess.get("updated_at") or 0) < cutoff:
+    expired: list[str] = []
+    with _lock:
+        for sid in list(_sessions.keys()):
+            sess = _sessions.get(sid) or {}
+            status = str(sess.get("status") or "").lower()
+            if (
+                status in _TERMINAL_STATUSES
+                and float(sess.get("updated_at") or 0) < cutoff
+            ):
+                expired.append(sid)
+        for sid in expired:
             _sessions.pop(sid, None)
-            _mirror_reg_sess(sid, None)
+    for sid in expired:
+        _mirror_reg_sess(sid, None)
 
 
 def _compact_session(sess: dict[str, Any]) -> dict[str, Any]:
@@ -737,6 +855,53 @@ def _local_solver_base_url(url: str | None = None) -> str:
     return raw
 
 
+def _is_loopback_captcha_endpoint(endpoint: str | None) -> bool:
+    """Return whether an endpoint is safe to use for the process-local solver."""
+    raw = str(endpoint or "").strip().lower()
+    return bool(
+        raw
+        and (
+            "127.0.0.1" in raw
+            or "localhost" in raw
+            or "[::1]" in raw
+            or raw.startswith("http://::1")
+        )
+    )
+
+
+def _freeze_captcha_job_config(
+    *,
+    captcha_provider: str | None,
+    yescaptcha_key: str | None,
+    captcha_endpoint: str | None,
+) -> tuple[str, str, str]:
+    """Normalize one immutable provider/key/endpoint tuple for a worker.
+
+    This helper is deliberately pure: it never reads module globals or the
+    environment.  Callers may resolve process defaults once at admission time,
+    but a running worker must only consume this frozen tuple.
+    """
+    provider = str(captcha_provider or "local").strip().lower()
+    if provider not in {"local", "yescaptcha"}:
+        provider = "local"
+
+    endpoint = str(captcha_endpoint or "").strip().rstrip("/")
+    key = str(yescaptcha_key or "").strip()
+    if provider == "local":
+        if not _is_loopback_captcha_endpoint(endpoint):
+            endpoint = _LOCAL_CAPTCHA_ENDPOINT
+        return provider, "local", endpoint
+
+    # A cloud job must never inherit a local endpoint/key left by another
+    # request.  Supplying the concrete default also prevents the vendored
+    # solver from consulting a mutable endpoint environment variable.
+    if not endpoint or _is_loopback_captcha_endpoint(endpoint):
+        endpoint = _DEFAULT_YESCAPTCHA_ENDPOINT
+    if key == "local":
+        key = ""
+    return provider, key, endpoint
+
+
 def probe_local_solver(
     url: str | None = None,
     *,
@@ -744,8 +909,9 @@ def probe_local_solver(
 ) -> dict[str, Any]:
     """Probe inline Turnstile Solver readiness.
 
-    HTTP up is enough to accept createTask (lazy browser mode warms on first
-    solve). We prefer ``/health`` but also accept ``/`` returning any HTTP body.
+    A structured ``/health`` response is authoritative.  The root endpoint is
+    only a compatibility fallback when ``/health`` is missing or cannot be
+    parsed; it must never override an explicit unhealthy result.
     """
     base = _local_solver_base_url(url)
     out: dict[str, Any] = {
@@ -755,6 +921,9 @@ def probe_local_solver(
         "http_up": False,
         "lazy": None,
         "pool_ready": None,
+        "stalled": None,
+        "degraded": None,
+        "pending": None,
         "error": None,
         "status_code": None,
     }
@@ -780,21 +949,28 @@ def probe_local_solver(
             data = json.loads(body) if body else {}
         except Exception:
             data = {}
-        if isinstance(data, dict):
+        structured_health = isinstance(data, dict) and any(
+            key in data
+            for key in ("ok", "ready", "stalled", "pool_ready", "lazy")
+        )
+        if structured_health:
             out["lazy"] = data.get("lazy")
             out["pool_ready"] = data.get("pool_ready")
+            out["stalled"] = data.get("stalled")
+            out["degraded"] = data.get("degraded")
+            out["pending"] = data.get("pending")
             # Solver process is ready when /health answers ok=true.
             # pool_ready may still be false under TURNSTILE_LAZY=1 — that is OK;
             # browsers warm on the first captcha task.
-            if data.get("ok") is False:
+            if data.get("ok") is False or data.get("stalled") is True:
                 out["error"] = f"solver health ok=false body={body[:200]}"
+            elif data.get("ready") is False:
+                out["error"] = f"solver not ready body={body[:200]}"
             else:
                 out["ok"] = True
                 out["ready"] = True
                 return out
-        else:
-            out["ok"] = True
-            out["ready"] = True
+            # A valid health payload is authoritative even when unhealthy.
             return out
     except Exception as e:  # noqa: BLE001
         out["error"] = f"health: {e}"
@@ -1238,6 +1414,8 @@ def _pick_proxy_from_pool(
 # --------------------------------------------------------------------------- #
 def _prepare_registration_session(
     *,
+    captcha_provider: str,
+    captcha_endpoint: str,
     yescaptcha_key: str,
     proxy: str,
     moemail_api_key: str | None = None,
@@ -1250,6 +1428,7 @@ def _prepare_registration_session(
     batch_index: int | None = None,
     batch_total: int | None = None,
     start_delay: float = 0.0,
+    probe_delay_sec: float | int | None = None,
 ) -> dict[str, Any]:
     """Create mailbox + session record. Does NOT start the registration worker."""
     if start_delay > 0:
@@ -1283,27 +1462,35 @@ def _prepare_registration_session(
         "oauth": None,
         "auth_json": None,
         "error": None,
+        "captcha_provider": captcha_provider,
+        "captcha_endpoint": captcha_endpoint,
         "yescaptcha_key": yescaptcha_key,
         "proxy": proxy or None,
         "adapter_build": ADAPTER_BUILD,
         "batch_id": batch_id,
         "batch_index": batch_index,
         "batch_total": batch_total,
+        "probe_delay_sec": _normalize_probe_delay(probe_delay_sec),
         # Keep receiver process-local only (not mirrored to Redis).
         "_receiver": receiver,
     }
+    batch_snapshot: dict[str, Any] | None = None
     with _lock:
         _sessions[sid] = sess
         if batch_id and batch_id in _batches:
             _batches[batch_id]["session_ids"].append(sid)
             _batches[batch_id]["updated_at"] = _now()
-            _mirror_reg_batch(batch_id, dict(_batches[batch_id]))
+            batch_snapshot = dict(_batches[batch_id])
+    if batch_id and batch_snapshot is not None:
+        _mirror_reg_batch(batch_id, batch_snapshot)
     _mirror_reg_sess(sid, sess)
     return {"ok": True, **_compact_session(sess)}
 
 
 def _start_one_registration(
     *,
+    captcha_provider: str,
+    captcha_endpoint: str,
     yescaptcha_key: str,
     proxy: str,
     moemail_api_key: str | None = None,
@@ -1316,9 +1503,12 @@ def _start_one_registration(
     batch_index: int | None = None,
     batch_total: int | None = None,
     start_delay: float = 0.0,
+    probe_delay_sec: float | int | None = None,
 ) -> dict[str, Any]:
     """Create one session and spawn its worker thread (single-job path)."""
     prepared = _prepare_registration_session(
+        captcha_provider=captcha_provider,
+        captcha_endpoint=captcha_endpoint,
         yescaptcha_key=yescaptcha_key,
         proxy=proxy,
         moemail_api_key=moemail_api_key,
@@ -1331,6 +1521,7 @@ def _start_one_registration(
         batch_index=batch_index,
         batch_total=batch_total,
         start_delay=start_delay,
+        probe_delay_sec=probe_delay_sec,
     )
     if not prepared.get("ok"):
         return prepared
@@ -1345,7 +1536,11 @@ def _start_one_registration(
             _sessions[sid]["status"] = "started"
             _sessions[sid]["message"] = f"started; email={_sessions[sid].get('email') or ''}"
             _sessions[sid]["updated_at"] = _now()
-            _mirror_reg_sess(sid, _sessions[sid])
+            started_snapshot = dict(_sessions[sid])
+        else:
+            started_snapshot = None
+    if started_snapshot is not None:
+        _mirror_reg_sess(sid, started_snapshot)
     # Single-job starts are not covered by the batch finalizer — log "running"
     # immediately so 任务日志 shows the registration task right away.
     if not batch_id:
@@ -1363,9 +1558,48 @@ def _start_one_registration(
                 finished=False,
                 detail={**payload["detail"], "phase": "started"},
             )
+    def _run_single_admitted() -> None:
+        admission_flag = {"released": False}
+        admitted = False
+
+        def _single_cancel() -> None:
+            with _lock:
+                current = _sessions.get(sid) or {}
+            if _session_cancel_requested(current):
+                raise _RegCancelled("cancelled while waiting for admission")
+
+        try:
+            _wait_reg_admission(check_cancel=_single_cancel)
+            admitted = True
+            _run_registration(
+                sid,
+                yescaptcha_key,
+                proxy or "",
+                receiver,
+                admission_flag=admission_flag,
+                captcha_provider=captcha_provider,
+                captcha_endpoint=captcha_endpoint,
+                probe_delay_sec=probe_delay_sec,
+            )
+        except _RegCancelled as exc:
+            with _lock:
+                current = _sessions.get(sid)
+                if current is not None:
+                    current["status"] = "cancelled"
+                    current["message"] = str(exc)
+                    current["error"] = "cancelled"
+                    current["updated_at"] = _now()
+                    snapshot = dict(current)
+                else:
+                    snapshot = None
+            if snapshot is not None:
+                _mirror_reg_sess(sid, snapshot)
+        finally:
+            if admitted:
+                _release_reg_admission_once(admission_flag)
+
     threading.Thread(
-        target=_run_registration,
-        args=(sid, yescaptcha_key, proxy or "", receiver),
+        target=_run_single_admitted,
         daemon=True,
         name=f"gba-reg-{sid[-8:]}",
     ).start()
@@ -1381,6 +1615,7 @@ def start_registration(
     captcha_provider: str | None = None,
     local_solver_url: str | None = None,
     yescaptcha_key: str | None = None,
+    yescaptcha_endpoint: str | None = None,
     proxy: str | None = None,
     proxy_username: str | None = None,
     proxy_password: str | None = None,
@@ -1412,17 +1647,9 @@ def start_registration(
 
     _clean_old_sessions()
 
-    # Allow admin form / env to override settle window for post-import probe.
-    if probe_delay_sec is not None:
-        try:
-            globals()["REGISTER_PROBE_DELAY_SEC"] = max(
-                0.0, min(600.0, float(probe_delay_sec))
-            )
-            os.environ["GROK2API_REG_PROBE_DELAY_SEC"] = str(
-                int(globals()["REGISTER_PROBE_DELAY_SEC"])
-            )
-        except (TypeError, ValueError):
-            pass
+    # Freeze request-local settle time once. Never mutate the module default or
+    # environment: another concurrent batch may already be approaching probe.
+    job_probe_delay = _normalize_probe_delay(probe_delay_sec)
 
     provider = (
         captcha_provider
@@ -1433,68 +1660,58 @@ def start_registration(
     ).strip().lower()
     if provider not in {"local", "yescaptcha"}:
         provider = "local"
-    try:
-        globals()["CAPTCHA_PROVIDER"] = provider
-    except Exception:
-        pass
 
     if provider == "local":
         # Always inline in main container; ignore any external/custom URL.
-        solver_url = _local_solver_base_url(local_solver_url)
-        try:
-            globals()["LOCAL_SOLVER_URL"] = solver_url
-        except Exception:
-            pass
-        os.environ["GROK2API_LOCAL_SOLVER_URL"] = solver_url
-        os.environ["LOCAL_SOLVER_URL"] = solver_url
-        os.environ["GROK2API_YESCAPTCHA_ENDPOINT"] = solver_url
-        os.environ["YESCAPTCHA_ENDPOINT"] = solver_url
-        key = "local"
+        local_endpoint_seed = (
+            local_solver_url
+            or LOCAL_SOLVER_URL
+            or os.environ.get("GROK2API_LOCAL_SOLVER_URL")
+            or os.environ.get("LOCAL_SOLVER_URL")
+            or _LOCAL_CAPTCHA_ENDPOINT
+        )
+        provider, key, captcha_endpoint = _freeze_captcha_job_config(
+            captcha_provider=provider,
+            yescaptcha_key="local",
+            captcha_endpoint=_local_solver_base_url(local_endpoint_seed),
+        )
         # Gate: never spawn registration workers before the inline solver answers.
         # Lazy browser mode is fine (pool_ready may be false); HTTP /health is enough.
-        solver_wait = wait_for_local_solver(solver_url)
+        solver_wait = wait_for_local_solver(captcha_endpoint)
         if not solver_wait.get("ready"):
             return {
                 "ok": False,
                 "error": solver_wait.get("error")
-                or f"本地过盾未就绪: {solver_url}",
+                or f"本地过盾未就绪: {captcha_endpoint}",
                 "local_solver": solver_wait,
             }
     else:
-        # Cloud YesCaptcha must not inherit local solver endpoint/key.
-        try:
-            globals()["LOCAL_SOLVER_URL"] = ""
-        except Exception:
-            pass
-        for k in (
-            "GROK2API_LOCAL_SOLVER_URL",
-            "LOCAL_SOLVER_URL",
-            "GROK2API_YESCAPTCHA_ENDPOINT",
-            "YESCAPTCHA_ENDPOINT",
-            "YESCAPTCHA_API_BASE",
-        ):
-            os.environ.pop(k, None)
-        key = (
+        # Resolve shared defaults exactly once.  From here onward every session
+        # and worker carries its own immutable cloud key + endpoint.
+        key_seed = (
             yescaptcha_key
             or YESCAPTCHA_KEY
             or os.environ.get("GROK2API_YESCAPTCHA_KEY")
             or os.environ.get("YESCAPTCHA_API_KEY")
             or ""
-        ).strip()
-        if key == "local":
-            key = ""
+        )
+        endpoint_seed = (
+            yescaptcha_endpoint
+            or os.environ.get("GROK2API_YESCAPTCHA_ENDPOINT")
+            or os.environ.get("YESCAPTCHA_ENDPOINT")
+            or os.environ.get("YESCAPTCHA_API_BASE")
+            or _DEFAULT_YESCAPTCHA_ENDPOINT
+        )
+        provider, key, captcha_endpoint = _freeze_captcha_job_config(
+            captcha_provider=provider,
+            yescaptcha_key=key_seed,
+            captcha_endpoint=endpoint_seed,
+        )
         if not key:
             return {
                 "ok": False,
                 "error": "YESCAPTCHA_KEY is required (set GROK2API_YESCAPTCHA_KEY, save in 协议注册配置, or pass yescaptcha_key)",
             }
-
-    if key and key != YESCAPTCHA_KEY:
-        # keep module attr in sync for subsequent workers
-        try:
-            globals()["YESCAPTCHA_KEY"] = key
-        except Exception:
-            pass
 
     try:
         n = int(count if count is not None else 1)
@@ -1540,6 +1757,8 @@ def start_registration(
     # Single job — keep original response shape for UI compatibility.
     if n == 1:
         return _start_one_registration(
+            captcha_provider=provider,
+            captcha_endpoint=captcha_endpoint,
             yescaptcha_key=key,
             proxy=proxy_val,
             moemail_api_key=moemail_api_key,
@@ -1548,6 +1767,7 @@ def start_registration(
             domain=domain,
             expiry_ms=expiry_ms,
             mail_provider=mail_prov,
+            probe_delay_sec=job_probe_delay,
         )
 
     batch_id = f"batch_{uuid.uuid4().hex[:12]}"
@@ -1555,6 +1775,7 @@ def start_registration(
     proxy_snapshot = (proxy or "\n".join(proxy_pool) or proxy_val or "").strip()
     reg_cfg = _snapshot_reg_config(
         captcha_provider=provider,
+        captcha_endpoint=captcha_endpoint,
         yescaptcha_key=key,
         proxy=proxy_snapshot,
         moemail_api_key=moemail_api_key,
@@ -1564,6 +1785,7 @@ def start_registration(
         expiry_ms=expiry_ms,
         concurrency=workers,
         stagger_ms=stagger,
+        probe_delay_sec=job_probe_delay,
         mail_provider=mail_prov,
     )
     reg_cfg["proxy_strategy"] = proxy_strat
@@ -1583,6 +1805,7 @@ def start_registration(
         "finished": 0,
         "ok_count": 0,
         "fail_count": 0,
+        "cancel_count": 0,
         "spawned": 0,
         "reg_config": reg_cfg,
         "owner_pid": os.getpid(),
@@ -1618,6 +1841,7 @@ def start_registration(
         concurrency=workers,
         stagger_ms=stagger,
         captcha_provider=provider,
+        captcha_endpoint=captcha_endpoint,
         yescaptcha_key=key,
         proxy=proxy_snapshot,
         proxy_strategy=proxy_strat,
@@ -1627,6 +1851,7 @@ def start_registration(
         domain=domain,
         expiry_ms=expiry_ms,
         mail_provider=mail_prov,
+        probe_delay_sec=job_probe_delay,
     )
     if not started.get("ok"):
         return started
@@ -1665,6 +1890,7 @@ def _spawn_batch_runner(
     concurrency: int,
     stagger_ms: int,
     captcha_provider: str,
+    captcha_endpoint: str,
     yescaptcha_key: str,
     proxy: str,
     proxy_strategy: str | None = None,
@@ -1674,6 +1900,7 @@ def _spawn_batch_runner(
     domain: str | None,
     expiry_ms: int | None,
     mail_provider: str | None = None,
+    probe_delay_sec: float | int | None = None,
 ) -> dict[str, Any]:
     """Start the ThreadPool spawner for a batch (also used by resume/reclaim)."""
     bid = str(batch_id or "").strip()
@@ -1682,8 +1909,10 @@ def _spawn_batch_runner(
     batch = _load_reg_batch(bid)
     if not batch:
         return {"ok": False, "error": "registration batch not found"}
+    job_probe_delay = _normalize_probe_delay(probe_delay_sec)
 
     if remaining <= 0:
+        complete_snapshot: dict[str, Any] | None = None
         with _lock:
             b = _batches.get(bid) or dict(batch)
             b["runner_alive"] = False
@@ -1691,7 +1920,9 @@ def _spawn_batch_runner(
             b["updated_at"] = _now()
             b["message"] = "nothing to spawn"
             _batches[bid] = b
-            _mirror_reg_batch(bid, dict(b))
+            complete_snapshot = dict(b)
+        if complete_snapshot is not None:
+            _mirror_reg_batch(bid, complete_snapshot)
         return {
             "ok": True,
             "batch_id": bid,
@@ -1700,65 +1931,28 @@ def _spawn_batch_runner(
             "batch": get_registration_batch(bid),
         }
 
-    acquired, lock_token = _try_acquire_batch_runner(bid)
-    if not acquired:
-        return {
-            "ok": False,
-            "error": "batch runner already active on another worker",
-            "batch_id": bid,
-            "already_running": True,
-        }
-
-    provider = (captcha_provider or "local").strip().lower()
-    if provider not in {"local", "yescaptcha"}:
-        provider = "local"
-    key = (yescaptcha_key or "").strip()
+    provider, key, frozen_endpoint = _freeze_captcha_job_config(
+        captcha_provider=captcha_provider,
+        yescaptcha_key=yescaptcha_key,
+        captcha_endpoint=captcha_endpoint,
+    )
     if provider == "local":
-        key = "local"
-        solver_url = _local_solver_base_url(None)
-        try:
-            globals()["CAPTCHA_PROVIDER"] = "local"
-            globals()["LOCAL_SOLVER_URL"] = solver_url
-        except Exception:
-            pass
-        os.environ["GROK2API_CAPTCHA_PROVIDER"] = "local"
-        os.environ["CAPTCHA_PROVIDER"] = "local"
-        os.environ["GROK2API_LOCAL_SOLVER_URL"] = solver_url
-        os.environ["LOCAL_SOLVER_URL"] = solver_url
-        os.environ["GROK2API_YESCAPTCHA_ENDPOINT"] = solver_url
-        os.environ["YESCAPTCHA_ENDPOINT"] = solver_url
-        solver_wait = wait_for_local_solver(solver_url)
+        solver_wait = wait_for_local_solver(frozen_endpoint)
         if not solver_wait.get("ready"):
-            _release_batch_runner(bid, lock_token)
             return {
                 "ok": False,
                 "error": solver_wait.get("error")
-                or f"本地过盾未就绪: {solver_url}",
+                or f"本地过盾未就绪: {frozen_endpoint}",
                 "batch_id": bid,
                 "local_solver": solver_wait,
             }
     else:
         if not key:
-            _release_batch_runner(bid, lock_token)
             return {
                 "ok": False,
                 "error": "YESCAPTCHA_KEY missing",
                 "batch_id": bid,
             }
-        try:
-            globals()["CAPTCHA_PROVIDER"] = "yescaptcha"
-            globals()["YESCAPTCHA_KEY"] = key
-            globals()["LOCAL_SOLVER_URL"] = ""
-        except Exception:
-            pass
-        for k in (
-            "GROK2API_LOCAL_SOLVER_URL",
-            "LOCAL_SOLVER_URL",
-            "GROK2API_YESCAPTCHA_ENDPOINT",
-            "YESCAPTCHA_ENDPOINT",
-            "YESCAPTCHA_API_BASE",
-        ):
-            os.environ.pop(k, None)
 
     # `proxy` may be multi-line pool text; expand once for this runner.
     proxy_pool = _proxy_pool(proxy)
@@ -1771,6 +1965,19 @@ def _spawn_batch_runner(
     workers = max(1, min(int(concurrency or DEFAULT_CONCURRENCY), MAX_CONCURRENCY, remaining))
     stagger = max(0, min(int(stagger_ms or 400), 10_000))
 
+    # Acquire only after potentially slow solver readiness checks. Otherwise a
+    # 90s fencing token can expire while startup waits up to 120s, and the stale
+    # runner begins feeding before its first renewal tick.
+    acquired, lock_token = _try_acquire_batch_runner(bid)
+    if not acquired:
+        return {
+            "ok": False,
+            "error": "batch runner lock unavailable or already active on another worker",
+            "batch_id": bid,
+            "already_running": True,
+        }
+
+    runner_snapshot: dict[str, Any] | None = None
     with _lock:
         b = _batches.get(bid) or dict(batch)
         b["status"] = "running"
@@ -1782,6 +1989,7 @@ def _spawn_batch_runner(
         b["adapter_build"] = ADAPTER_BUILD
         b["reg_config"] = _snapshot_reg_config(
             captcha_provider=provider,
+            captcha_endpoint=frozen_endpoint,
             yescaptcha_key=key,
             proxy=proxy_snapshot,
             moemail_api_key=moemail_api_key,
@@ -1791,6 +1999,7 @@ def _spawn_batch_runner(
             expiry_ms=expiry_ms,
             concurrency=workers,
             stagger_ms=stagger,
+            probe_delay_sec=job_probe_delay,
             mail_provider=mail_provider,
         )
         b["reg_config"]["proxy_strategy"] = proxy_strat
@@ -1801,6 +2010,7 @@ def _spawn_batch_runner(
         prior_finished = int(b.get("finished") or 0)
         prior_ok = int(b.get("ok_count") or 0)
         prior_fail = int(b.get("fail_count") or 0)
+        prior_cancel = int(b.get("cancel_count") or 0)
         b["message"] = (
             f"starting remaining={remaining} threads={workers}"
             + (f" already_done={prior_finished}" if prior_finished else "")
@@ -1810,12 +2020,16 @@ def _spawn_batch_runner(
             b["finished"] = 0
             b["ok_count"] = 0
             b["fail_count"] = 0
+            b["cancel_count"] = 0
         else:
             b["finished"] = prior_finished
             b["ok_count"] = prior_ok
             b["fail_count"] = prior_fail
+            b["cancel_count"] = prior_cancel
         _batches[bid] = b
-        _mirror_reg_batch(bid, dict(b))
+        runner_snapshot = dict(b)
+    if runner_snapshot is not None:
+        _mirror_reg_batch(bid, runner_snapshot)
 
     def _run_batch() -> None:
         from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -1826,7 +2040,9 @@ def _spawn_batch_runner(
         finished = int(_seed.get("finished") or 0)
         ok_n = int(_seed.get("ok_count") or 0)
         fail_n = int(_seed.get("fail_count") or 0)
+        cancel_n = int(_seed.get("cancel_count") or 0)
         stop_renew = False
+        runner_ownership_lost = threading.Event()
         # Feed the pool gradually: only keep ~workers(+prefetch) jobs prepared
         # at once. Submitting all remaining jobs up-front used to create hundreds
         # of mailboxes immediately and made stop/cancel racey under multi-thread.
@@ -1882,8 +2098,18 @@ def _spawn_batch_runner(
                 time.sleep(max(5.0, REG_BATCH_RUNNER_LOCK_TTL / 3))
                 if stop_renew:
                     break
+                if not _renew_batch_runner(bid, lock_token):
+                    # A different replica now owns the fencing token (or Redis
+                    # is unavailable). Never feed or mirror this stale runner.
+                    runner_ownership_lost.set()
+                    print(
+                        f"[registration] runner ownership lost for {bid}; "
+                        "stop feeding new jobs"
+                    )
+                    break
                 if _batch_cancel_requested():
                     # Keep heartbeat while draining, but mark status as stopping.
+                    stopping_snapshot: dict[str, Any] | None = None
                     with _lock:
                         bb = _batches.get(bid)
                         if bb is not None:
@@ -1898,15 +2124,19 @@ def _spawn_batch_runner(
                                 bb["status"] = "stopping"
                             bb["updated_at"] = _now()
                             bb["runner_alive"] = True
-                            _mirror_reg_batch(bid, dict(bb))
-                _renew_batch_runner(bid, lock_token)
+                            stopping_snapshot = dict(bb)
+                    if stopping_snapshot is not None:
+                        _mirror_reg_batch(bid, stopping_snapshot)
+                heartbeat_snapshot: dict[str, Any] | None = None
                 with _lock:
                     bb = _batches.get(bid)
                     if bb is not None:
                         bb["updated_at"] = _now()
                         bb["runner_alive"] = True
                         bb["owner_pid"] = os.getpid()
-                        _mirror_reg_batch(bid, dict(bb))
+                        heartbeat_snapshot = dict(bb)
+                if heartbeat_snapshot is not None:
+                    _mirror_reg_batch(bid, heartbeat_snapshot)
 
         renew_t = threading.Thread(
             target=_renew_loop,
@@ -1931,6 +2161,8 @@ def _spawn_batch_runner(
             # Small per-slot stagger only (not cumulative across the whole batch).
             delay = (stagger / 1000.0) * ((i - 1) % max(1, workers))
             prepared = _prepare_registration_session(
+                captcha_provider=provider,
+                captcha_endpoint=frozen_endpoint,
                 yescaptcha_key=key,
                 proxy=job_proxy,
                 moemail_api_key=moemail_api_key,
@@ -1943,10 +2175,16 @@ def _spawn_batch_runner(
                 batch_index=i,
                 batch_total=int((_load_reg_batch(bid) or {}).get("count") or remaining),
                 start_delay=delay,
+                probe_delay_sec=job_probe_delay,
             )
             if not prepared.get("ok"):
                 return prepared
             sid = str(prepared.get("id") or "")
+            cancel_snapshot: dict[str, Any] | None = None
+            started_snapshot: dict[str, Any] | None = None
+            cancelled_before_start = False
+            cancelled_result: dict[str, Any] = {}
+            receiver = None
             with _lock:
                 # Re-check cancel after prepare (user may stop mid-queue).
                 b1 = _batches.get(bid) or {}
@@ -1963,22 +2201,30 @@ def _spawn_batch_runner(
                         _sessions[sid]["cancel_requested"] = True
                         _sessions[sid]["updated_at"] = _now()
                         _sessions[sid].pop("_receiver", None)
-                        _mirror_reg_sess(sid, _sessions[sid])
-                    return {
+                        cancel_snapshot = dict(_sessions[sid])
+                    cancelled_before_start = True
+                    cancelled_result = {
                         "ok": False,
                         "id": sid,
                         "status": "cancelled",
                         "error": "cancelled",
                         "email": sess.get("email"),
                     }
-                receiver = sess.get("_receiver")
-                if sid in _sessions:
-                    _sessions[sid]["status"] = "started"
-                    _sessions[sid]["message"] = (
-                        f"started; email={_sessions[sid].get('email') or ''}"
-                    )
-                    _sessions[sid]["updated_at"] = _now()
-                    _mirror_reg_sess(sid, _sessions[sid])
+                else:
+                    receiver = sess.get("_receiver")
+                    if sid in _sessions:
+                        _sessions[sid]["status"] = "started"
+                        _sessions[sid]["message"] = (
+                            f"started; email={_sessions[sid].get('email') or ''}"
+                        )
+                        _sessions[sid]["updated_at"] = _now()
+                        started_snapshot = dict(_sessions[sid])
+            if cancel_snapshot is not None:
+                _mirror_reg_sess(sid, cancel_snapshot)
+            if cancelled_before_start:
+                return cancelled_result
+            if started_snapshot is not None:
+                _mirror_reg_sess(sid, started_snapshot)
             if not sid or receiver is None:
                 return {"ok": False, "error": "registration session prepare failed", "id": sid}
             # Cross-batch admission control: many resumed batches otherwise all
@@ -1987,6 +2233,10 @@ def _spawn_batch_runner(
             admission_flag = {"released": False}
             try:
                 def _job_cancel() -> None:
+                    if runner_ownership_lost.is_set():
+                        raise _RegCancelled(
+                            "runner ownership lost while waiting for admission"
+                        )
                     with _lock:
                         sess2 = _sessions.get(sid) or {}
                         b2 = _batches.get(bid) or {}
@@ -2004,15 +2254,21 @@ def _spawn_batch_runner(
                     job_proxy or "",
                     receiver,
                     admission_flag=admission_flag,
+                    captcha_provider=provider,
+                    captcha_endpoint=frozen_endpoint,
+                    probe_delay_sec=job_probe_delay,
                 )
             except _RegCancelled as e:
+                cancelled_snapshot: dict[str, Any] | None = None
                 with _lock:
                     if sid in _sessions:
                         _sessions[sid]["status"] = "cancelled"
                         _sessions[sid]["error"] = str(e)
                         _sessions[sid]["message"] = str(e)
                         _sessions[sid]["updated_at"] = _now()
-                        _mirror_reg_sess(sid, _sessions[sid])
+                        cancelled_snapshot = dict(_sessions[sid])
+                if cancelled_snapshot is not None:
+                    _mirror_reg_sess(sid, cancelled_snapshot)
                 return {
                     "ok": False,
                     "id": sid,
@@ -2038,7 +2294,7 @@ def _spawn_batch_runner(
             }
 
         def _note_result(idx: int, r: dict[str, Any] | None = None, exc: Exception | None = None) -> None:
-            nonlocal finished, ok_n, fail_n
+            nonlocal finished, ok_n, fail_n, cancel_n
             finished += 1
             if exc is not None:
                 fail_n += 1
@@ -2048,11 +2304,19 @@ def _spawn_batch_runner(
                 errors.append(f"#{idx}: empty result")
             elif r.get("ok"):
                 ok_n += 1
+            elif str(r.get("status") or "").strip().lower() in {
+                "cancelled",
+                "stopped",
+            }:
+                cancel_n += 1
             else:
                 fail_n += 1
                 errors.append(
                     f"#{idx}: {r.get('error') or r.get('status') or 'failed'}"
                 )
+            if runner_ownership_lost.is_set():
+                return
+            progress_snapshot: dict[str, Any] | None = None
             with _lock:
                 b = _batches.get(bid)
                 if b is not None:
@@ -2063,16 +2327,19 @@ def _spawn_batch_runner(
                     b["finished"] = finished
                     b["ok_count"] = ok_n
                     b["fail_count"] = fail_n
+                    b["cancel_count"] = cancel_n
                     b["spawned"] = len(b.get("session_ids") or [])
                     b["spawn_errors"] = errors[-20:]
                     b["runner_alive"] = True
                     b["inflight"] = len(in_flight)
                     b["message"] = (
                         f"running {finished}/{target_total} done "
-                        f"(ok={ok_n} fail={fail_n}, threads={workers}, "
+                        f"(ok={ok_n} fail={fail_n} cancel={cancel_n}, threads={workers}, "
                         f"inflight={len(in_flight)})"
                     )
-                    _mirror_reg_batch(bid, dict(b))
+                    progress_snapshot = dict(b)
+            if progress_snapshot is not None:
+                _mirror_reg_batch(bid, progress_snapshot)
 
         try:
             target_total = int((_load_reg_batch(bid) or {}).get("count") or remaining)
@@ -2084,11 +2351,13 @@ def _spawn_batch_runner(
                     while (
                         next_i <= remaining
                         and len(in_flight) < max_inflight
+                        and not runner_ownership_lost.is_set()
                         and not _batch_cancel_requested()
                     ):
                         fut = pool.submit(_job, next_i)
                         in_flight[fut] = next_i
                         next_i += 1
+                        submit_snapshot: dict[str, Any] | None = None
                         with _lock:
                             bb = _batches.get(bid)
                             if bb is not None:
@@ -2098,10 +2367,12 @@ def _spawn_batch_runner(
                                     bb["status"] = "running"
                                 bb["message"] = (
                                     f"running {finished}/{target_total} done "
-                                    f"(ok={ok_n} fail={fail_n}, threads={workers}, "
+                                    f"(ok={ok_n} fail={fail_n} cancel={cancel_n}, threads={workers}, "
                                     f"inflight={len(in_flight)})"
                                 )
-                                _mirror_reg_batch(bid, dict(bb))
+                                submit_snapshot = dict(bb)
+                        if submit_snapshot is not None:
+                            _mirror_reg_batch(bid, submit_snapshot)
 
                     if not in_flight:
                         break
@@ -2139,6 +2410,17 @@ def _spawn_batch_runner(
                     fut.cancel()
                 except Exception:
                     pass
+            if runner_ownership_lost.is_set():
+                # Do not publish counters or a terminal state after fencing was
+                # lost; the current Redis lock owner is authoritative now.
+                with _lock:
+                    stale = _batches.get(bid)
+                    if stale is not None:
+                        stale["runner_alive"] = False
+                        stale["inflight"] = 0
+                _release_batch_runner(bid, lock_token)
+                return
+            final_snapshot: dict[str, Any] | None = None
             with _lock:
                 b = _batches.get(bid)
                 if b is not None:
@@ -2146,6 +2428,7 @@ def _spawn_batch_runner(
                     b["finished"] = finished
                     b["ok_count"] = ok_n
                     b["fail_count"] = fail_n
+                    b["cancel_count"] = cancel_n
                     b["spawned"] = len(b.get("session_ids") or [])
                     b["spawn_errors"] = errors[-20:]
                     b["runner_alive"] = False
@@ -2156,54 +2439,63 @@ def _spawn_batch_runner(
                         "cancelled",
                         "stopped",
                     )
-                    if cancelled and finished < target_total:
+                    if cancelled:
                         b["status"] = "cancelled"
                         b["message"] = (
                             f"stopped {finished}/{target_total} "
-                            f"(ok={ok_n} fail={fail_n}, threads={workers})"
+                            f"(ok={ok_n} fail={fail_n} cancel={cancel_n}, threads={workers})"
                         )
-                    elif fail_n and not ok_n:
+                    elif cancel_n and not ok_n and not fail_n:
+                        b["status"] = "cancelled"
+                        b["message"] = (
+                            f"finished {finished}/{target_total} "
+                            f"(ok=0 fail=0 cancel={cancel_n}, threads={workers})"
+                        )
+                    elif fail_n and not ok_n and not cancel_n:
                         b["status"] = "error"
                         b["error"] = "; ".join(errors[:5]) or "all failed"
                         b["message"] = (
                             f"finished {finished}/{target_total} "
-                            f"(ok={ok_n} fail={fail_n}, threads={workers})"
+                            f"(ok={ok_n} fail={fail_n} cancel={cancel_n}, threads={workers})"
                             + (f"; errors={len(errors)}" if errors else "")
                         )
-                    elif fail_n:
+                    elif fail_n or cancel_n:
                         b["status"] = "partial"
                         b["message"] = (
                             f"finished {finished}/{target_total} "
-                            f"(ok={ok_n} fail={fail_n}, threads={workers})"
+                            f"(ok={ok_n} fail={fail_n} cancel={cancel_n}, threads={workers})"
                             + (f"; errors={len(errors)}" if errors else "")
                         )
                     else:
                         b["status"] = "done"
                         b["message"] = (
                             f"finished {finished}/{target_total} "
-                            f"(ok={ok_n} fail={fail_n}, threads={workers})"
+                            f"(ok={ok_n} fail={fail_n} cancel=0, threads={workers})"
                         )
-                    _mirror_reg_batch(bid, dict(b))
-                    st = str(b.get("status") or "done")
-                    _record_register_task(
-                        task_id=str(bid),
-                        summary=str(b.get("message") or f"协议注册批次 {bid}"),
-                        status=st,
-                        ok=st in {"done", "partial"} and ok_n > 0,
-                        progress_done=int(finished or 0),
-                        progress_total=int(target_total or finished or 0),
-                        finished=True,
-                        detail={
-                            "batch_id": bid,
-                            "ok_count": ok_n,
-                            "fail_count": fail_n,
-                            "threads": workers,
-                            "status": st,
-                            "errors": (errors or [])[:10],
-                            "phase": "finished",
-                            "adapter_build": ADAPTER_BUILD,
-                        },
-                    )
+                    final_snapshot = dict(b)
+            if final_snapshot is not None:
+                _mirror_reg_batch(bid, final_snapshot)
+                st = str(final_snapshot.get("status") or "done")
+                _record_register_task(
+                    task_id=str(bid),
+                    summary=str(final_snapshot.get("message") or f"协议注册批次 {bid}"),
+                    status=st,
+                    ok=st in {"done", "partial"} and ok_n > 0,
+                    progress_done=int(finished or 0),
+                    progress_total=int(target_total or finished or 0),
+                    finished=True,
+                    detail={
+                        "batch_id": bid,
+                        "ok_count": ok_n,
+                        "fail_count": fail_n,
+                        "cancel_count": cancel_n,
+                        "threads": workers,
+                        "status": st,
+                        "errors": (errors or [])[:10],
+                        "phase": "finished",
+                        "adapter_build": ADAPTER_BUILD,
+                    },
+                )
             _release_batch_runner(bid, lock_token)
 
     threading.Thread(
@@ -2227,7 +2519,19 @@ def _run_registration(
     proxy: str,
     receiver: Any,
     admission_flag: dict[str, bool] | None = None,
+    *,
+    captcha_provider: str,
+    captcha_endpoint: str,
+    probe_delay_sec: float | int | None = None,
 ) -> None:
+    # Freeze before any network/browser work.  Do not re-resolve these values
+    # from globals/environment later: concurrent local/cloud starts intentionally
+    # share this process but must never share captcha configuration.
+    job_provider, job_solver_key, job_endpoint = _freeze_captcha_job_config(
+        captcha_provider=captcha_provider,
+        yescaptcha_key=yescaptcha_key,
+        captcha_endpoint=captcha_endpoint,
+    )
     with _lock:
         sess = _sessions.get(sid)
     if not sess:
@@ -2235,9 +2539,17 @@ def _run_registration(
         sess = _load_reg_sess(sid)
     if not sess:
         return
+    job_probe_delay = _normalize_probe_delay(
+        probe_delay_sec
+        if probe_delay_sec is not None
+        else sess.get("probe_delay_sec")
+    )
+    sess["probe_delay_sec"] = job_probe_delay
     # Re-bind process-local map so later progress stays readable on this worker.
     with _lock:
         _sessions[sid] = sess
+
+    last_cancel_poll = 0.0
 
     def _refresh_cancel_from_redis() -> None:
         """Pull cancel_requested from Redis so multi-worker stop works.
@@ -2245,6 +2557,14 @@ def _run_registration(
         Also honour batch-level stop so stopping a batch reaches in-flight
         sessions even if the session mirror lags.
         """
+        nonlocal last_cancel_poll
+        now_mono = time.monotonic()
+        # Solver polling emits progress every 250ms. Reading both session and
+        # batch from Redis on every tick creates thousands of redundant calls
+        # and starves progress updates behind the process-wide state lock.
+        if now_mono - last_cancel_poll < 1.0:
+            return
+        last_cancel_poll = now_mono
         if not _reg_redis():
             return
         try:
@@ -2310,6 +2630,7 @@ def _run_registration(
 
     def update(status: str, message: str, **kwargs: Any) -> None:
         _refresh_cancel_from_redis()
+        mirror_payload: dict[str, Any] | None = None
         with _lock:
             cur = _sessions.get(sid) or sess
             # Batch-level cancel also aborts this worker.
@@ -2333,7 +2654,12 @@ def _run_registration(
             cur["updated_at"] = _now()
             cur.update(kwargs)
             _sessions[sid] = cur
-            _mirror_reg_sess(sid, cur)
+            mirror_payload = dict(cur)
+        # Redis I/O must never run while `_lock` is held. A slow Redis write
+        # otherwise freezes every worker's heartbeat and makes the UI appear
+        # stuck at the previous phase.
+        if mirror_payload is not None:
+            _mirror_reg_sess(sid, mirror_payload)
 
     def _check_cancel() -> None:
         _refresh_cancel_from_redis()
@@ -2396,19 +2722,11 @@ def _run_registration(
                 "config TURNSTILE_SITEKEY is empty."
             )
 
-        provider = (
-            CAPTCHA_PROVIDER
-            or os.environ.get("GROK2API_CAPTCHA_PROVIDER")
-            or os.environ.get("CAPTCHA_PROVIDER")
-            or "local"
-        ).strip().lower()
-        if provider not in {"local", "yescaptcha"}:
-            provider = "local"
+        provider = job_provider
+        endpoint = job_endpoint
+        solver_key = job_solver_key
 
         if provider == "local":
-            # Always use in-container inline solver; ignore external/custom URL.
-            endpoint = _local_solver_base_url(None)
-            solver_key = "local"
             auto_fallback = False
             # Re-check right before first solve so a mid-batch solver restart
             # doesn't burn mailboxes while HTTP is still down.
@@ -2423,27 +2741,6 @@ def _run_registration(
                     or f"本地过盾未就绪，无法开始打码: {endpoint}"
                 )
         else:
-            # Cloud YesCaptcha only; never inherit local solver endpoint.
-            endpoint = (
-                os.environ.get("GROK2API_YESCAPTCHA_ENDPOINT")
-                or os.environ.get("YESCAPTCHA_ENDPOINT")
-                or os.environ.get("YESCAPTCHA_API_BASE")
-                or ""
-            ).strip() or None
-            # Guard against accidental local leftover endpoint.
-            if endpoint and (
-                "127.0.0.1" in endpoint
-                or "localhost" in endpoint
-                or endpoint.rstrip("/").endswith(":5072")
-            ):
-                endpoint = None
-            solver_key = (
-                yescaptcha_key
-                or YESCAPTCHA_KEY
-                or os.environ.get("GROK2API_YESCAPTCHA_KEY")
-                or os.environ.get("YESCAPTCHA_API_KEY")
-                or ""
-            ).strip()
             if not solver_key or solver_key == "local":
                 raise RuntimeError("YesCaptcha 模式需要有效的 YESCAPTCHA_KEY")
             auto_fallback = True
@@ -2482,10 +2779,7 @@ def _run_registration(
         _check_cancel()
 
         def _solve_turnstile(url: str, *, premium: bool = True) -> Any:
-            # Local inline solver is single-process and browser-backed; concurrent
-            # createTask storms from many registration workers cause timeouts /
-            # mixed results. Serialize local solves while keeping YesCaptcha parallel.
-            # Local Camoufox has no premium tier — force Proxyless only.
+            global _local_captcha_waiters
             use_premium = bool(premium) and provider != "local"
             kwargs = {
                 "website_url": url,
@@ -2496,62 +2790,88 @@ def _run_registration(
             if provider != "local":
                 return solver.solve_turnstile(**kwargs)
 
-            # Local path: do NOT block the whole worker silently under the lock.
-            # Bulk (>=600) jobs easily queue for minutes; reclaim previously
-            # killed those sessions after ~180s of no heartbeat.
-            wait_started = time.time()
+            # Keep the local path single-flight, but never let a poisoned solver
+            # hold every registration worker forever.
+            wait_started = time.monotonic()
             last_beat = 0.0
-            while True:
-                _check_cancel()
-                acquired = _local_captcha_lock.acquire(timeout=5.0)
-                if not acquired:
-                    waited = time.time() - wait_started
-                    if waited - last_beat >= 15.0:
-                        last_beat = waited
+            waiter_registered = True
+            with _local_captcha_waiters_lock:
+                _local_captcha_waiters += 1
+                queue_depth = _local_captcha_waiters
+            try:
+                while True:
+                    _check_cancel()
+                    waited = time.monotonic() - wait_started
+                    remaining = LOCAL_CAPTCHA_QUEUE_TIMEOUT_SEC - waited
+                    if remaining <= 0:
                         update(
                             "solving_turnstile",
-                            f"queued for local Turnstile ({int(waited)}s) "
-                            f"[{ADAPTER_BUILD}]",
+                            f"local Turnstile queue timeout after {int(waited)}s "
+                            f"(depth={queue_depth}) [{ADAPTER_BUILD}]",
+                            local_captcha_queue_wait_sec=round(waited, 1),
+                            local_captcha_queue_depth=queue_depth,
                         )
-                    continue
-                try:
-                    waited = time.time() - wait_started
-                    if waited >= 1.0:
+                        raise TimeoutError(
+                            f"local Turnstile queue timeout after {waited:.1f}s "
+                            f"(limit={LOCAL_CAPTCHA_QUEUE_TIMEOUT_SEC:.0f}s)"
+                        )
+
+                    acquired = _local_captcha_lock.acquire(
+                        timeout=min(5.0, max(0.1, remaining))
+                    )
+                    if not acquired:
+                        if waited - last_beat >= 15.0:
+                            last_beat = waited
+                            with _local_captcha_waiters_lock:
+                                queue_depth = _local_captcha_waiters
+                            update(
+                                "solving_turnstile",
+                                f"queued for local Turnstile ({int(waited)}s, "
+                                f"depth={queue_depth}) [{ADAPTER_BUILD}]",
+                                local_captcha_queue_wait_sec=round(waited, 1),
+                                local_captcha_queue_depth=queue_depth,
+                            )
+                        continue
+
+                    with _local_captcha_waiters_lock:
+                        _local_captcha_waiters = max(0, _local_captcha_waiters - 1)
+                        queue_depth = _local_captcha_waiters
+                    waiter_registered = False
+                    try:
+                        waited = time.monotonic() - wait_started
                         update(
                             "solving_turnstile",
                             f"solving Turnstile via {solver_label} "
                             f"(after {int(waited)}s queue) [{ADAPTER_BUILD}]",
+                            local_captcha_queue_wait_sec=round(waited, 1),
+                            local_captcha_queue_depth=queue_depth,
                         )
-                    else:
-                        update(
-                            "solving_turnstile",
-                            f"solving Turnstile via {solver_label} (before email code)",
-                        )
-                    _check_cancel()
-                    try:
-                        return solver.solve_turnstile(**kwargs)
-                    except Exception as e:
-                        # Camoufox queue meltdown / timeout → brief global pause
-                        msg = str(e).lower()
-                        if any(
-                            k in msg
-                            for k in (
-                                "timeout",
-                                "timed out",
-                                "queue",
-                                "busy",
-                                "no browser",
-                                "target closed",
-                                "crashed",
-                            )
-                        ):
-                            _note_reg_pressure(f"local captcha: {e}")
-                        raise
-                finally:
-                    try:
+                        _check_cancel()
+                        try:
+                            return solver.solve_turnstile(**kwargs)
+                        except Exception as exc:
+                            message = str(exc).lower()
+                            if any(
+                                marker in message
+                                for marker in (
+                                    "timeout",
+                                    "timed out",
+                                    "queue",
+                                    "busy",
+                                    "no browser",
+                                    "target closed",
+                                    "crashed",
+                                    "no slot",
+                                )
+                            ):
+                                _note_reg_pressure(f"local captcha: {exc}")
+                            raise
+                    finally:
                         _local_captcha_lock.release()
-                    except Exception:
-                        pass
+            finally:
+                if waiter_registered:
+                    with _local_captcha_waiters_lock:
+                        _local_captcha_waiters = max(0, _local_captcha_waiters - 1)
 
         try:
             # Local: Proxyless only. Remote YesCaptcha: premium M1 first.
@@ -2560,6 +2880,25 @@ def _run_registration(
             raise
         except Exception as captcha_err:
             _check_cancel()
+            infra_error = str(captcha_err).lower()
+            if provider == "local" and any(
+                marker in infra_error
+                for marker in (
+                    "queue timeout",
+                    "task_timeout",
+                    "did not complete within",
+                    "no_slot_available",
+                    "no slot available",
+                    "failed to acquire browser",
+                    "browser_disconnected",
+                    "connection refused",
+                )
+            ):
+                # A second page URL cannot repair a wedged local browser pool;
+                # retrying only doubles lock hold time and stalls every waiter.
+                raise RuntimeError(
+                    f"local Turnstile infrastructure failure: {captcha_err}"
+                ) from captcha_err
             alt_url = "https://accounts.x.ai/sign-up?redirect=cloud-console"
             if website_url.rstrip("/") == alt_url.rstrip("/"):
                 alt_url = "https://accounts.x.ai/sign-up?redirect=grok-com"
@@ -3186,12 +3525,12 @@ def _run_registration(
                 print(f"[grok-build-auth] WARN: CLIProxyAPI auto-push failed: {e}")
         # Auto probe newly imported accounts so they are validated in the pool.
         # Release global admission BEFORE the settle sleep so bulk jobs don't
-        # hold scarce inflight slots for REGISTER_PROBE_DELAY_SEC after success.
+        # hold scarce inflight slots during this job's frozen settle delay.
         if admission_flag is not None:
             _release_reg_admission_once(admission_flag)
         probe_summaries: list[dict[str, Any]] = []
         if imported_ids:
-            delay = max(0.0, float(REGISTER_PROBE_DELAY_SEC or 0.0))
+            delay = job_probe_delay
             if delay > 0:
                 update(
                     "probing",
@@ -3296,6 +3635,7 @@ def _run_registration(
         )
         return
     except _RegCancelled as exc:
+        cancel_snapshot: dict[str, Any] | None = None
         with _lock:
             cur = _sessions.get(sid) or sess
             cur["status"] = "cancelled"
@@ -3304,12 +3644,15 @@ def _run_registration(
             cur["cancel_requested"] = True
             cur["updated_at"] = _now()
             _sessions[sid] = cur
-            _mirror_reg_sess(sid, cur)
+            cancel_snapshot = dict(cur)
+        if cancel_snapshot is not None:
+            _mirror_reg_sess(sid, cancel_snapshot)
         return
     except Exception as exc:  # noqa: BLE001
         try:
             update("error", f"failed: {exc}", error=str(exc))
         except _RegCancelled:
+            cancel_snapshot = None
             with _lock:
                 cur = _sessions.get(sid) or sess
                 cur["status"] = "cancelled"
@@ -3318,7 +3661,9 @@ def _run_registration(
                 cur["cancel_requested"] = True
                 cur["updated_at"] = _now()
                 _sessions[sid] = cur
-                _mirror_reg_sess(sid, cur)
+                cancel_snapshot = dict(cur)
+            if cancel_snapshot is not None:
+                _mirror_reg_sess(sid, cancel_snapshot)
     finally:
         if client is not None:
             try:
@@ -3513,6 +3858,9 @@ def reclaim_orphaned_registration_sessions(
             f"reclaimed orphan session after {age:.0f}s "
             f"(status was {st}; runner_alive={has_runner})"
         )
+        batch_seed = _load_reg_batch(bid) if bid else None
+        reclaimed_snapshot: dict[str, Any] | None = None
+        reclaimed_batch_snapshot: dict[str, Any] | None = None
         with _lock:
             cur = _sessions.get(sid) or dict(sess)
             prev = str(cur.get("status") or "").strip().lower()
@@ -3527,6 +3875,14 @@ def reclaim_orphaned_registration_sessions(
             cur["status"] = "error"
             cur["error"] = msg
             cur["message"] = msg
+            # This row records an abandoned attempt; it must not consume a
+            # durable batch slot or inflate final error/done counters.  A
+            # resumed runner creates a fresh session for the same logical slot.
+            cur["retryable"] = True
+            cur["orphaned"] = True
+            cur["retryable_orphan"] = True
+            cur["orphaned_at"] = now
+            cur["orphaned_from_status"] = prev
             # Ask any still-alive worker to exit; do NOT bump batch finished here.
             # Bumping finished permanently consumes bulk slots that should be
             # retried after a dead runner, and can double-count when a live
@@ -3534,9 +3890,9 @@ def reclaim_orphaned_registration_sessions(
             cur["cancel_requested"] = True if has_runner else False
             cur["updated_at"] = now
             _sessions[sid] = cur
-            _mirror_reg_sess(sid, dict(cur))
+            reclaimed_snapshot = dict(cur)
             if bid:
-                b = _batches.get(bid) or _load_reg_batch(bid) or {"id": bid}
+                b = _batches.get(bid) or batch_seed or {"id": bid}
                 b = dict(b)
                 # Do NOT bump batch updated_at here — that falsely signals a live
                 # runner to multi-worker reclaim/resume and blocks auto-heal.
@@ -3547,7 +3903,11 @@ def reclaim_orphaned_registration_sessions(
                     b["runner_alive"] = False
                     b["inflight"] = 0
                 _batches[bid] = b
-                _mirror_reg_batch(bid, dict(b))
+                reclaimed_batch_snapshot = dict(b)
+        if reclaimed_snapshot is not None:
+            _mirror_reg_sess(sid, reclaimed_snapshot)
+        if bid and reclaimed_batch_snapshot is not None:
+            _mirror_reg_batch(bid, reclaimed_batch_snapshot)
         reclaimed.append(
             {
                 "id": sid,
@@ -3600,30 +3960,38 @@ def resume_registration_batch(
             "batch_id": bid,
         }
 
-    # Drop dead runner lock if our process does not own it (TTL may still hold).
-    if force and _reg_redis():
+    # A Redis runner token is a fencing lease owned by some process.  We do not
+    # retain enough ownership information here to prove it is ours, so force
+    # resume must never delete/overwrite it.  Fail before reclaiming sessions;
+    # the caller can retry after the bounded lock TTL expires naturally.
+    if _reg_redis_configured():
+        lock_k = _batch_runner_lock_key(bid)
         try:
             from grok2api.store.redis_client import get_str as redis_get
 
-            lock_k = _batch_runner_lock_key(bid)
             token = redis_get(lock_k)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "batch_id": bid,
+                "error": f"runner lock check failed; retry later: {exc}",
+                "runner_lock_check_failed": True,
+                "retry_after_sec": REG_BATCH_RUNNER_LOCK_TTL,
+            }
+        if token:
             with _lock:
                 local_alive = bool(_active_batch_runners.get(bid))
-            if token and not local_alive:
-                try:
-                    from grok2api.store.redis_client import compare_and_delete
-
-                    compare_and_delete(lock_k, str(token))
-                except Exception:
-                    try:
-                        # last resort: overwrite with short TTL empty marker then let expire
-                        from grok2api.store.redis_client import set_ex
-
-                        set_ex(lock_k, "reclaimed", 1)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+            return {
+                "ok": False,
+                "batch_id": bid,
+                "error": (
+                    "batch runner lock is still live; wait for its TTL before resume"
+                ),
+                "runner_lock_live": True,
+                "remote_runner_lock_live": not local_alive,
+                "local_runner_alive": local_alive,
+                "retry_after_sec": REG_BATCH_RUNNER_LOCK_TTL,
+            }
 
     reclaimed = reclaim_orphaned_registration_sessions(
         stale_sec=reclaim_stale_sec, batch_id=bid
@@ -3641,7 +4009,10 @@ def resume_registration_batch(
             for sid in sids:
                 sess = sessions_redis.reg_sess_get(str(sid)) or {}
                 st_s = str(sess.get("status") or "").lower()
-                if st_s in _TERMINAL_STATUSES:
+                if (
+                    st_s in _TERMINAL_STATUSES
+                    and not _is_retryable_orphan_session(sess)
+                ):
                     terminal += 1
         except Exception:
             terminal = finished
@@ -3649,6 +4020,7 @@ def resume_registration_batch(
         terminal = finished
     remaining = max(0, count - max(finished, terminal))
     if remaining <= 0:
+        complete_snapshot: dict[str, Any] | None = None
         with _lock:
             b = _batches.get(bid) or dict(batch)
             b["status"] = "done" if int(b.get("fail_count") or 0) == 0 else "partial"
@@ -3659,7 +4031,9 @@ def resume_registration_batch(
                 f"(count={count} finished={finished} terminal={terminal})"
             )
             _batches[bid] = b
-            _mirror_reg_batch(bid, dict(b))
+            complete_snapshot = dict(b)
+        if complete_snapshot is not None:
+            _mirror_reg_batch(bid, complete_snapshot)
         return {
             "ok": True,
             "batch_id": bid,
@@ -3670,9 +4044,19 @@ def resume_registration_batch(
         }
 
     cfg = batch.get("reg_config") if isinstance(batch.get("reg_config"), dict) else {}
-    provider = str(cfg.get("captcha_provider") or CAPTCHA_PROVIDER or "local").strip().lower()
-    key = str(cfg.get("yescaptcha_key") or "").strip()
+    provider, key, captcha_endpoint = _freeze_captcha_job_config(
+        captcha_provider=str(cfg.get("captcha_provider") or "local"),
+        yescaptcha_key=str(cfg.get("yescaptcha_key") or ""),
+        captcha_endpoint=str(
+            cfg.get("captcha_endpoint")
+            or cfg.get("local_solver_url")
+            or ""
+        ),
+    )
     proxy = str(cfg.get("proxy") or "").strip()
+    # Legacy Redis batches predate this field; resume them with the immutable
+    # process-start default, never a value written by a later request.
+    probe_delay = _normalize_probe_delay(cfg.get("probe_delay_sec"))
     workers = int(cfg.get("concurrency") or batch.get("concurrency") or DEFAULT_CONCURRENCY)
     # Local captcha is the bottleneck; when resuming after restart, prefer a
     # safer concurrency so multiple auto-resumed batches don't thrash Camoufox.
@@ -3694,8 +4078,17 @@ def resume_registration_batch(
     proxy_strategy = str(cfg.get("proxy_strategy") or "round_robin").strip().lower()
 
     # Clear cancel so spawn is allowed.
+    resume_snapshot: dict[str, Any] | None = None
+    pre_resume_snapshot: dict[str, Any] | None = None
     with _lock:
         b = _batches.get(bid) or dict(batch)
+        pre_resume_snapshot = dict(b)
+        if force:
+            try:
+                prior_epoch = max(0, int(b.get("state_epoch") or 0))
+            except (TypeError, ValueError, OverflowError):
+                prior_epoch = 0
+            b["state_epoch"] = prior_epoch + 1
         b["cancel_requested"] = False
         if str(b.get("status") or "").lower() in {"stopping", "cancelled", "stopped", "error"}:
             b["status"] = "running"
@@ -3705,7 +4098,35 @@ def resume_registration_batch(
             f"(reclaimed={reclaimed.get('reclaimed') or 0})"
         )
         _batches[bid] = b
-        _mirror_reg_batch(bid, dict(b))
+        resume_snapshot = dict(b)
+    if resume_snapshot is not None:
+        reset_accepted = _mirror_reg_batch(
+            bid,
+            resume_snapshot,
+            allow_state_reset=bool(force),
+        )
+        if force and not reset_accepted:
+            # Redis owns the generation fence. If a concurrent resume already
+            # consumed this epoch (or Redis failed), do not launch a local
+            # runner whose snapshots will be rejected or re-cancelled.
+            with _lock:
+                current = _batches.get(bid)
+                if (
+                    isinstance(current, dict)
+                    and current.get("state_epoch") == resume_snapshot.get("state_epoch")
+                    and current.get("updated_at") == resume_snapshot.get("updated_at")
+                    and pre_resume_snapshot is not None
+                ):
+                    _batches[bid] = pre_resume_snapshot
+            return {
+                "ok": False,
+                "batch_id": bid,
+                "status": (pre_resume_snapshot or batch).get("status"),
+                "error": (
+                    "force resume generation reset was not accepted by Redis; "
+                    "runner was not started"
+                ),
+            }
 
     _ensure_registration_watchdog()
     spawned = _spawn_batch_runner(
@@ -3714,6 +4135,7 @@ def resume_registration_batch(
         concurrency=workers,
         stagger_ms=stagger,
         captcha_provider=provider,
+        captcha_endpoint=captcha_endpoint,
         yescaptcha_key=key,
         proxy=proxy,
         proxy_strategy=proxy_strategy,
@@ -3723,6 +4145,7 @@ def resume_registration_batch(
         domain=cfg.get("domain"),
         expiry_ms=cfg.get("expiry_ms"),
         mail_provider=mail_provider,
+        probe_delay_sec=probe_delay,
     )
     out = {
         "ok": bool(spawned.get("ok")),
@@ -3833,6 +4256,7 @@ def reclaim_orphaned_registration_batches(
         # No lock + no local runner = dead runner. Clear sticky runner_alive
         # even if updated_at is recent (reclaim/TTL used to refresh it).
         if bool(b.get("runner_alive")) or int(b.get("inflight") or 0) > 0:
+            cleared_snapshot: dict[str, Any] | None = None
             with _lock:
                 cur = _batches.get(bid) or dict(b)
                 cur = dict(cur)
@@ -3843,7 +4267,9 @@ def reclaim_orphaned_registration_batches(
                     "cleared sticky runner_alive (no runner lock)"
                 )
                 _batches[bid] = cur
-                _mirror_reg_batch(bid, dict(cur))
+                cleared_snapshot = dict(cur)
+            if cleared_snapshot is not None:
+                _mirror_reg_batch(bid, cleared_snapshot)
             b = cur
         count = int(b.get("count") or 0)
         finished = int(b.get("finished") or 0)
@@ -4003,6 +4429,7 @@ def stop_registration_session(session_id: str) -> dict[str, Any]:
             "already_terminal": True,
             "message": sess.get("message") or st,
         }
+    stop_snapshot: dict[str, Any] | None = None
     with _lock:
         cur = _sessions.get(sid) or dict(sess)
         cur["cancel_requested"] = True
@@ -4010,8 +4437,10 @@ def stop_registration_session(session_id: str) -> dict[str, Any]:
         cur["message"] = "stop requested; waiting for worker to exit"
         cur["updated_at"] = _now()
         _sessions[sid] = cur
-        _mirror_reg_sess(sid, cur)
         out = _compact_session(cur)
+        stop_snapshot = dict(cur)
+    if stop_snapshot is not None:
+        _mirror_reg_sess(sid, stop_snapshot)
     return {"ok": True, "id": sid, **out}
 
 
@@ -4026,6 +4455,7 @@ def stop_registration_batch(batch_id: str) -> dict[str, Any]:
 
     # Mark batch cancelled FIRST so spawner/workers observe stop even before
     # individual session mirrors catch up (multi-worker / Redis path).
+    initial_stop_snapshot: dict[str, Any] | None = None
     with _lock:
         b = _batches.get(bid) or dict(batch)
         b["cancel_requested"] = True
@@ -4040,8 +4470,10 @@ def stop_registration_batch(batch_id: str) -> dict[str, Any]:
         b["message"] = "stop requested; signalling sessions"
         b["updated_at"] = _now()
         _batches[bid] = b
-        _mirror_reg_batch(bid, dict(b))
         sids = list(b.get("session_ids") or [])
+        initial_stop_snapshot = dict(b)
+    if initial_stop_snapshot is not None:
+        _mirror_reg_batch(bid, initial_stop_snapshot)
 
     stopped: list[str] = []
     already: list[str] = []
@@ -4056,6 +4488,7 @@ def stop_registration_batch(batch_id: str) -> dict[str, Any]:
         else:
             stopped.append(str(sid))
 
+    final_stop_snapshot: dict[str, Any] | None = None
     with _lock:
         b = _batches.get(bid) or dict(batch)
         b["cancel_requested"] = True
@@ -4073,8 +4506,10 @@ def stop_registration_batch(batch_id: str) -> dict[str, Any]:
         )
         b["updated_at"] = _now()
         _batches[bid] = b
-        _mirror_reg_batch(bid, dict(b))
         out = dict(b)
+        final_stop_snapshot = dict(b)
+    if final_stop_snapshot is not None:
+        _mirror_reg_batch(bid, final_stop_snapshot)
     return {
         "ok": True,
         "batch_id": bid,
@@ -4122,14 +4557,63 @@ def stop_all_active_registrations() -> dict[str, Any]:
     }
 
 
+def _unique_session_ids(values: list[Any]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for value in values or []:
+        sid = str(value or "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        out.append(sid)
+    return out
+
+
+def _load_reg_sessions_once(
+    session_ids: list[str],
+) -> dict[str, dict[str, Any] | None]:
+    """Bulk-load a stable session snapshot without holding `_lock` over I/O."""
+    ids = _unique_session_ids(list(session_ids or []))
+    remote: dict[str, dict[str, Any]] = {}
+    if ids and _reg_redis():
+        try:
+            from grok2api.store import sessions_redis
+
+            remote = sessions_redis.reg_sess_get_many(ids)
+        except Exception:
+            remote = {}
+
+    out: dict[str, dict[str, Any] | None] = {}
+    with _lock:
+        for sid in ids:
+            local = _sessions.get(sid)
+            remote_sess = remote.get(sid)
+            chosen = local
+            if remote_sess is not None:
+                if local is None:
+                    chosen = dict(remote_sess)
+                elif float(remote_sess.get("updated_at") or 0) > float(
+                    local.get("updated_at") or 0
+                ):
+                    chosen = _merge_reg_remote(local, remote_sess)
+                if chosen is not None:
+                    _sessions[sid] = chosen
+            out[sid] = dict(chosen) if isinstance(chosen, dict) else None
+    return out
+
+
 def list_registration_sessions() -> dict[str, Any]:
     _clean_old_sessions()
     # Merge Redis-visible sessions/batches so other workers can observe progress.
+    remote_sessions: list[dict[str, Any]] = []
+    remote_batches: list[dict[str, Any]] = []
     if _reg_redis():
         try:
             from grok2api.store import sessions_redis
 
-            for remote in sessions_redis.reg_sess_list():
+            remote_sessions = sessions_redis.reg_sess_list() or []
+            remote_batches = sessions_redis.reg_batch_list() or []
+            for remote in remote_sessions:
                 sid = str(remote.get("id") or "")
                 if not sid:
                     continue
@@ -4147,7 +4631,7 @@ def list_registration_sessions() -> dict[str, Any]:
                                 if isinstance(k, str) and k.startswith("_") and k not in remote:
                                     merged[k] = v
                             _sessions[sid] = merged
-            for remote_b in sessions_redis.reg_batch_list():
+            for remote_b in remote_batches:
                 bid = str(remote_b.get("id") or remote_b.get("batch_id") or "")
                 if not bid:
                     continue
@@ -4169,38 +4653,50 @@ def list_registration_sessions() -> dict[str, Any]:
         except Exception:
             pass
     with _lock:
-        sessions = [_compact_session(s) for s in _sessions.values()]
-        sessions.sort(
-            key=lambda s: float(s.get("updated_at") or s.get("created_at") or 0),
-            reverse=True,
-        )
-        batches = []
-        for b in _batches.values():
-            sids = list(b.get("session_ids") or [])
-            stats = _batch_stats(sids, batch=b)
-            # If all observed sessions cancelled, surface batch as cancelled.
-            if sids and stats.get("running") == 0 and stats.get("cancelled", 0) > 0:
-                if (
-                    stats.get("imported", 0) == 0
-                    and stats.get("error", 0) == 0
-                    and stats.get("missing", 0) == 0
-                ):
-                    stats["batch_status"] = "cancelled"
-            item = {**b, **stats}
-            # Align top-level status with computed batch_status for UI restore filters.
-            bst = str(stats.get("batch_status") or "").lower()
-            cur = str(b.get("status") or "").lower()
-            if bst and (
-                cur in ("", "running", "starting")
-                or (bst in ("done", "partial", "error", "cancelled", "stopped") and stats.get("running", 0) == 0)
+        sessions_by_id = {
+            str(sid): dict(value)
+            for sid, value in _sessions.items()
+            if isinstance(value, dict)
+        }
+        batches_snapshot = [
+            dict(value) for value in _batches.values() if isinstance(value, dict)
+        ]
+
+    # Statistics are pure snapshot work. In particular, never perform Redis
+    # reads while holding `_lock`, because progress writers need the same lock.
+    sessions = [_compact_session(s) for s in sessions_by_id.values()]
+    sessions.sort(
+        key=lambda s: float(s.get("updated_at") or s.get("created_at") or 0),
+        reverse=True,
+    )
+    batches = []
+    for b in batches_snapshot:
+        sids = _unique_session_ids(list(b.get("session_ids") or []))
+        stats = _batch_stats(sids, sessions_by_id=sessions_by_id, batch=b)
+        if sids and stats.get("running") == 0 and stats.get("cancelled", 0) > 0:
+            if (
+                stats.get("imported", 0) == 0
+                and stats.get("error", 0) == 0
+                and stats.get("missing", 0) == 0
             ):
-                if cur != "stopping" or stats.get("running", 0) == 0:
-                    item["status"] = bst if bst != "running" or cur != "stopping" else cur
-            batches.append(item)
-        batches.sort(
-            key=lambda b: float(b.get("updated_at") or b.get("created_at") or 0),
-            reverse=True,
-        )
+                stats["batch_status"] = "cancelled"
+        item = {**b, **stats}
+        bst = str(stats.get("batch_status") or "").lower()
+        cur = str(b.get("status") or "").lower()
+        if bst and (
+            cur in ("", "running", "starting")
+            or (
+                bst in ("done", "partial", "error", "cancelled", "stopped")
+                and stats.get("running", 0) == 0
+            )
+        ):
+            if cur != "stopping" or stats.get("running", 0) == 0:
+                item["status"] = bst if bst != "running" or cur != "stopping" else cur
+        batches.append(item)
+    batches.sort(
+        key=lambda b: float(b.get("updated_at") or b.get("created_at") or 0),
+        reverse=True,
+    )
     return {
         "sessions": sessions,
         "batches": batches,
@@ -4227,6 +4723,7 @@ def get_registration_session(
 def _batch_stats(
     session_ids: list[str],
     *,
+    sessions_by_id: Mapping[str, dict[str, Any] | None],
     batch: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute batch counters from live sessions.
@@ -4236,11 +4733,15 @@ def _batch_stats(
     session keys aged out. When no live sessions remain, fall back to the
     persisted batch status/message counters.
     """
-    imported = error = running = cancelled = missing = 0
-    for sid in session_ids:
-        sess = _load_reg_sess(sid)
+    ids = _unique_session_ids(list(session_ids or []))
+    imported = error = running = cancelled = missing = retryable_orphans = 0
+    for sid in ids:
+        sess = sessions_by_id.get(sid)
         if not sess:
             missing += 1
+            continue
+        if _is_retryable_orphan_session(sess):
+            retryable_orphans += 1
             continue
         st = str(sess.get("status") or "").lower()
         if st in ("imported", "success", "completed"):
@@ -4252,7 +4753,7 @@ def _batch_stats(
         else:
             running += 1
 
-    total = len(session_ids)
+    total = max(0, len(ids) - retryable_orphans)
     observed = imported + error + cancelled + running
     done = imported + error + cancelled
     target = 0
@@ -4264,6 +4765,19 @@ def _batch_stats(
     if target <= 0:
         target = total
 
+    def _batch_counter(*names: str, default: int = 0) -> int:
+        if not isinstance(batch, Mapping):
+            return max(0, int(default or 0))
+        for name in names:
+            value = batch.get(name)
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                return max(0, int(value))
+            except (TypeError, ValueError):
+                continue
+        return max(0, int(default or 0))
+
     status = "running"
     if observed == 0:
         # No live sessions left — trust last mirrored batch status if terminal.
@@ -4273,22 +4787,17 @@ def _batch_stats(
         if stored in ("done", "partial", "error", "cancelled", "stopped"):
             status = stored
             # Prefer stored counters when present so UI keeps final totals.
-            try:
-                imported = int(batch.get("imported") or imported)
-            except Exception:
-                pass
-            try:
-                error = int(batch.get("error") or error)
-            except Exception:
-                pass
-            try:
-                cancelled = int(batch.get("cancelled") or cancelled)
-            except Exception:
-                pass
-            try:
-                done = int(batch.get("done") or (imported + error + cancelled))
-            except Exception:
-                done = imported + error + cancelled
+            imported = _batch_counter("ok_count", "imported", default=imported)
+            error = _batch_counter("fail_count", "error", default=error)
+            cancelled = _batch_counter(
+                "cancel_count", "cancelled", default=cancelled
+            )
+            finished_counter = _batch_counter("finished", "done")
+            if stored in ("cancelled", "stopped") and target > 0:
+                cancelled = max(cancelled, target - imported - error)
+            done = max(finished_counter, imported + error + cancelled)
+            if target > 0:
+                done = min(target, done)
             running = 0
         elif total and missing >= total:
             # All session keys gone and no terminal marker.
@@ -4296,18 +4805,11 @@ def _batch_stats(
             # batch as "running" forever (ghost cards after Redis TTL).
             msg = str((batch or {}).get("message") or "")
             if isinstance(batch, dict):
-                try:
-                    imported = int(batch.get("imported") or imported or 0)
-                except Exception:
-                    pass
-                try:
-                    error = int(batch.get("error") or error or 0)
-                except Exception:
-                    pass
-                try:
-                    cancelled = int(batch.get("cancelled") or cancelled or 0)
-                except Exception:
-                    pass
+                imported = _batch_counter("ok_count", "imported", default=imported)
+                error = _batch_counter("fail_count", "error", default=error)
+                cancelled = _batch_counter(
+                    "cancel_count", "cancelled", default=cancelled
+                )
             # Parse "ok=N fail=M" style messages written by the spawner.
             if imported == 0 and error == 0 and cancelled == 0 and msg:
                 import re as _re
@@ -4324,7 +4826,10 @@ def _batch_stats(
                         error = int(m_fail.group(1))
                     except Exception:
                         pass
-            done = imported + error + cancelled
+            finished_counter = _batch_counter("finished", "done")
+            done = max(finished_counter, imported + error + cancelled)
+            if target > 0:
+                done = min(target, done)
             if cancelled and not imported and not error:
                 status = "cancelled"
             elif imported and not error and not cancelled:
@@ -4382,8 +4887,79 @@ def _batch_stats(
         "cancelled": cancelled,
         "running": running,
         "missing": missing,
+        "retryable_orphans": retryable_orphans,
         "done": done,
         "batch_status": status,
+    }
+
+
+def _batch_stats_from_counters(
+    batch: Mapping[str, Any], *, session_count: int
+) -> dict[str, Any]:
+    """O(1) progress for large batches using runner-maintained counters."""
+    try:
+        target = max(int(batch.get("count") or 0), int(session_count or 0))
+    except (TypeError, ValueError):
+        target = max(0, int(session_count or 0))
+    try:
+        finished = max(0, min(target, int(batch.get("finished") or 0)))
+    except (TypeError, ValueError):
+        finished = 0
+    try:
+        imported = max(0, min(target, int(batch.get("ok_count") or 0)))
+    except (TypeError, ValueError):
+        imported = 0
+    try:
+        error = max(
+            0,
+            min(max(0, target - imported), int(batch.get("fail_count") or 0)),
+        )
+    except (TypeError, ValueError):
+        error = 0
+    try:
+        explicit_cancelled = max(0, int(batch.get("cancel_count") or 0))
+    except (TypeError, ValueError):
+        explicit_cancelled = 0
+    cancelled = min(max(0, target - imported - error), explicit_cancelled)
+
+    stored = str(batch.get("status") or batch.get("batch_status") or "").lower()
+    terminal = stored in {"done", "partial", "error", "cancelled", "stopped"}
+    if stored in {"cancelled", "stopped"}:
+        # A stopped batch also owns the unspawned remainder. Count it as
+        # cancelled rather than as an error or a phantom running job.
+        cancelled = max(cancelled, max(0, target - imported - error))
+    running = 0 if terminal else max(0, target - finished)
+    done = (
+        min(target, max(finished, imported + error + cancelled))
+        if terminal
+        else finished
+    )
+
+    status = stored if terminal else "running"
+    if not terminal and target > 0 and finished >= target:
+        if cancelled and not imported and not error:
+            status = "cancelled"
+        elif imported and (error or cancelled):
+            status = "partial"
+        elif error:
+            status = "error"
+        elif cancelled:
+            status = "partial"
+        else:
+            status = "done"
+        running = 0
+        done = target
+
+    return {
+        "total": target,
+        "imported": imported,
+        "error": error,
+        "cancelled": cancelled,
+        "running": running,
+        "missing": 0,
+        "done": done,
+        "batch_status": status,
+        "stats_source": "batch_counters",
     }
 
 
@@ -4391,13 +4967,20 @@ def get_registration_batch(batch_id: str) -> dict[str, Any] | None:
     b = _load_reg_batch(batch_id)
     if not b:
         return None
-    sids = list(b.get("session_ids") or [])
-    stats = _batch_stats(sids, batch=b)
+    sids = _unique_session_ids(list(b.get("session_ids") or []))
     # Keep response bounded for large batches: newest sessions first for UI.
     MAX_BATCH_SESSIONS = 120
+    visible_ids = sids[-MAX_BATCH_SESSIONS:]
+    sessions_by_id = _load_reg_sessions_once(visible_ids)
+    if len(sids) > MAX_BATCH_SESSIONS:
+        # The runner updates these counters on every completed future. Avoid
+        # loading thousands of historical session blobs on every UI poll.
+        stats = _batch_stats_from_counters(b, session_count=len(sids))
+    else:
+        stats = _batch_stats(sids, sessions_by_id=sessions_by_id, batch=b)
     sessions = []
-    for s in sids[-MAX_BATCH_SESSIONS:]:
-        sess = _load_reg_sess(s)
+    for sid in visible_ids:
+        sess = sessions_by_id.get(sid)
         if sess:
             sessions.append(_compact_session(sess))
     # Prefer recency if timestamps available.
@@ -4408,7 +4991,20 @@ def get_registration_batch(batch_id: str) -> dict[str, Any] | None:
         )
     except Exception:
         pass
-    out = {**b, **stats, "sessions": sessions}
+    out = {
+        **b,
+        **stats,
+        # Do not put the full durable id history back on the hot polling path.
+        # `session_count` preserves the total while callers use the bounded tail.
+        "session_ids": visible_ids,
+        "sessions": sessions,
+        "session_count": len(sids),
+        "session_ids_limit": MAX_BATCH_SESSIONS,
+        "session_ids_truncated": len(sids) > MAX_BATCH_SESSIONS,
+        "sessions_returned": len(sessions),
+        "sessions_limit": MAX_BATCH_SESSIONS,
+        "sessions_truncated": len(sids) > MAX_BATCH_SESSIONS,
+    }
     # Surface effective status for older UIs that only read `status`.
     if stats.get("batch_status"):
         # Don't clobber an explicit cooperative "stopping" marker while workers live.

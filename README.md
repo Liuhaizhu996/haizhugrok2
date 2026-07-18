@@ -123,14 +123,23 @@ TURNSTILE_THREAD=3 GROK2API_REG_CONCURRENCY=3 docker compose up -d --build
 | `GROK2API_INLINE_SOLVER` | `1` | `1` 时入口脚本在主容器内启动过盾 |
 | `GROK2API_REG_CONCURRENCY` | `3` | 协议注册默认并发 |
 | `GROK2API_REG_GLOBAL_INFLIGHT` | `6` | 跨批次全局同时注册上限 |
+| `GROK2API_LOCAL_CAPTCHA_QUEUE_TIMEOUT_SEC` | `240` | 本地 solver 排队硬截止；超时后该任务失败收敛，不再永久卡住 |
 | `GROK2API_REG_TTL_SEC` | `259200`（72h） | 注册批次/会话 Redis TTL（大批量可调高） |
 | `GROK2API_REG_WATCHDOG_SEC` | `45` | 运行中自愈扫描间隔 |
 | `GROK2API_SSO_DEVICE_RETRIES` | `6` | device-flow 限流重试次数 |
 | `TURNSTILE_THREAD` | `= REG_CONCURRENCY` | 本地过盾浏览器线程数 |
 | `TURNSTILE_BROWSER_TYPE` | `camoufox` | 过盾浏览器类型 |
+| `TURNSTILE_TASK_TIMEOUT_SEC` | `90` | 单个 solver 任务总 deadline |
+| `TURNSTILE_BROWSER_ACQUIRE_TIMEOUT_SEC` | `45` | 浏览器池取槽 deadline |
+| `TURNSTILE_POOL_WARM_TIMEOUT_SEC` | `90` | 浏览器池启动 deadline |
+| `TURNSTILE_CONTEXT_CLOSE_TIMEOUT_SEC` | `5` | context/driver 清理 deadline |
+| `TURNSTILE_MAX_PENDING` | `2 × THREAD` | solver 接受的 active+queued 任务上限 |
 | `TURNSTILE_PORT` | `5072` | 内联过盾监听端口（容器内 loopback） |
 
 > 2 核小机器建议 `TURNSTILE_THREAD=1~2`；`3` 已较重，`5` 容易把 CPU/内存打满。
+
+`GET /health` 现在同时返回 `ready/stalled/degraded/pending/checked_out/oldest_task_age_sec`。
+`ok=true` 只代表进程存活；调度侧应以 `ready=true` 且 `stalled=false` 作为接收新任务的条件。
 
 **默认只映射应用端口 `3000`（内联部署）。**
 栈内 **PostgreSQL / Redis / 本地过盾** 都不绑定宿主机端口：

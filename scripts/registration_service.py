@@ -31,6 +31,7 @@ if str(ROOT) not in sys.path:
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 try:
     from grok2api.upstream import grok_build_adapter as reg
@@ -163,6 +164,7 @@ async def start_job(
             "captcha_provider",
             "local_solver_url",
             "yescaptcha_key",
+            "yescaptcha_endpoint",
             "proxy",
             "proxy_username",
             "proxy_password",
@@ -180,7 +182,10 @@ async def start_job(
         )
         if k in body
     }
-    result = adapter.start_registration(**kwargs)
+    # Adapter startup performs synchronous solver readiness/network checks.
+    # Keep them off the single uvicorn event loop so progress/health polling
+    # remains responsive while a local solver is booting or unhealthy.
+    result = await run_in_threadpool(adapter.start_registration, **kwargs)
     if not isinstance(result, dict):
         raise HTTPException(status_code=500, detail="invalid registration response")
     if result.get("ok") is False:
@@ -238,7 +243,10 @@ async def resume_batch(batch_id: str, request: Request) -> dict[str, Any]:
             force = bool(body.get("force"))
     except Exception:
         force = False
-    return _jsonable(adapter.resume_registration_batch(batch_id, force=force))
+    result = await run_in_threadpool(
+        adapter.resume_registration_batch, batch_id, force=force
+    )
+    return _jsonable(result)
 
 
 @app.post(f"{API_PREFIX}/batches/{{batch_id}}/stop")
@@ -264,12 +272,13 @@ async def reclaim(request: Request) -> dict[str, Any]:
     if callable(fn):
         # signature may not take auto_resume; call best-effort
         try:
-            return _jsonable(fn(auto_resume=auto_resume))  # type: ignore[misc]
+            result = await run_in_threadpool(fn, auto_resume=auto_resume)
         except TypeError:
-            return _jsonable(fn())
+            result = await run_in_threadpool(fn)
+        return _jsonable(result)
     fn2 = getattr(adapter, "reclaim_orphaned_registration_sessions", None)
     if callable(fn2):
-        return _jsonable(fn2())
+        return _jsonable(await run_in_threadpool(fn2))
     return {"ok": True, "reclaimed": 0}
 
 

@@ -41,7 +41,9 @@ DEFAULT_ENDPOINTS = (
 def resolve_yescaptcha_endpoint(explicit: str | None = None) -> str:
     """Pick YesCaptcha API host.
 
-    Prefer env override, then explicit arg, then international host.
+    Prefer the per-instance explicit endpoint, then the process default.  A
+    running local batch and a cloud batch may coexist, so mutable environment
+    state must not override a worker's captured endpoint.
     """
     env = (
         os.environ.get("GROK2API_YESCAPTCHA_ENDPOINT")
@@ -49,10 +51,10 @@ def resolve_yescaptcha_endpoint(explicit: str | None = None) -> str:
         or os.environ.get("YESCAPTCHA_API_BASE")
         or ""
     ).strip()
-    if env:
-        return env.rstrip("/")
     if explicit:
         return explicit.rstrip("/")
+    if env:
+        return env.rstrip("/")
     # Default: international. Domestic users should set
     # GROK2API_YESCAPTCHA_ENDPOINT=https://cn.yescaptcha.com
     return DEFAULT_ENDPOINTS[0]

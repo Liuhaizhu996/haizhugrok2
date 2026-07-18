@@ -3344,7 +3344,7 @@ function startRegPolling({ immediate = true, intervalMs = 1000 } = {}) {
   try { clearTimeout(regPollTimer); } catch (_) {}
   // Active registration needs ~1s freshness so waiting_email / captcha lines
   // do not sit stale. Stopping uses a gentler cadence.
-  const ms = Math.max(regStopping ? 1200 : 450, Number(intervalMs) || 600);
+  const ms = Math.max(regStopping ? 1500 : 1000, Number(intervalMs) || 1000);
   regPollTimer = setInterval(() => {
     pollRegSession().catch(() => {});
   }, ms);
@@ -4735,9 +4735,12 @@ async function pollRegSession() {
   // is enough for timely log updates in the common path.
   let batch = null;
   let batchMissing = false;
+  let batchUnavailable = false;
   if (regBatchId) {
     try {
-      batch = await api("/accounts/register-email/batches/" + encodeURIComponent(regBatchId));
+      batch = await api("/accounts/register-email/batches/" + encodeURIComponent(regBatchId), {
+        timeoutMs: 8000,
+      });
       if (batch && Array.isArray(batch.session_ids)) {
         for (const id of batch.session_ids) {
           if (id && !regSessionIds.includes(id)) regSessionIds.push(id);
@@ -4745,7 +4748,15 @@ async function pollRegSession() {
       }
     } catch (e) {
       batchMissing = isNotFoundError(e);
+      batchUnavailable = !batchMissing;
     }
+  }
+
+  // A transient batch timeout is a backpressure signal. Never fan it out into
+  // hundreds of per-session requests; retry the one batch request next tick.
+  if (regBatchId && !batch) {
+    if (batchMissing) markTrackedRegistrationMissing("batch not found while polling");
+    if (batchUnavailable || batchMissing) return;
   }
 
   const ids = regSessionIds.length ? regSessionIds : (regSessionId ? [regSessionId] : []);
@@ -4760,16 +4771,22 @@ async function pollRegSession() {
     let sessions = [];
     let sessionHits = 0;
     let sessionMisses = 0;
-    if (batch && Array.isArray(batch.sessions) && batch.sessions.length) {
+    if (batch && Array.isArray(batch.sessions)) {
       sessions = batch.sessions.slice();
       sessionHits = sessions.length;
     } else {
-      // Parallel fetches: serial awaits on N sessions made each tick multi-second
-      // and caused the log panel to lag far behind real progress.
+      // Legacy/single-session fallback only. Keep a hard request window so
+      // stale browser state cannot create an unbounded Promise.all storm.
+      const pointIds = ids.slice(-12);
       const results = await Promise.all(
-        ids.map(async (id) => {
+        pointIds.map(async (id) => {
           try {
-            return { ok: true, data: await api("/accounts/register-email/sessions/" + encodeURIComponent(id)) };
+            return {
+              ok: true,
+              data: await api("/accounts/register-email/sessions/" + encodeURIComponent(id), {
+                timeoutMs: 8000,
+              }),
+            };
           } catch (e) {
             return { ok: false, missing: isNotFoundError(e) };
           }
@@ -4794,15 +4811,28 @@ async function pollRegSession() {
     // Prefer batch payload; only sweep /sessions when batch is incomplete by a
     // meaningful margin (avoids multi-second list lag every tick).
     const needListSweep = (() => {
+      // A tracked batch is fully represented by counters plus its bounded row
+      // window. Never defeat that bound with a full Redis-backed list sweep.
+      if (regBatchId) return false;
       if (!batch) return true;
-      if (!Array.isArray(batch.sessions) || !batch.sessions.length) return true;
-      const want = Array.isArray(batch.session_ids) ? batch.session_ids.length : 0;
+      const rows = Array.isArray(batch.sessions) ? batch.sessions : [];
+      const want = Number(
+        batch.session_count ||
+          (Array.isArray(batch.session_ids) ? batch.session_ids.length : 0) ||
+          0
+      );
+      // A bounded batch response is intentional, not evidence that progress is
+      // missing. Batch counters plus the latest rows are sufficient.
+      if (batch.sessions_truncated === true || (rows.length >= 120 && want > rows.length)) {
+        return false;
+      }
+      if (!rows.length) return want > 0;
       if (want <= 0) return false;
       // tolerate small lag between spawn and embed; sweep only when far behind
-      return batch.sessions.length + 2 < want;
+      return rows.length + 2 < want;
     })();
     if (needListSweep) try {
-      const all = await api("/accounts/register-email/sessions");
+      const all = await api("/accounts/register-email/sessions", { timeoutMs: 8000 });
       if (all && Array.isArray(all.sessions)) {
         const trackedIds = new Set(
           (regSessionIds && regSessionIds.length

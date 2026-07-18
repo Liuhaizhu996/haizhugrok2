@@ -1,0 +1,9 @@
+# Content-hashed admin assets must have identical bytes on Windows and Linux.
+static/js/*.js text eol=lf
+static/css/*.css text eol=lf
+static/admin/*.html text eol=lf
+static/dist/*.js text eol=lf
+static/dist/*.css text eol=lf
+static/dist/manifest.json text eol=lf
+scripts/build_admin_assets.py text eol=lf
+tests/*.py text eol=lf

@@ -74,7 +74,7 @@ window.G2A = window.G2A || {};
     const raw = (cause && (cause.message || String(cause))) || "Failed to fetch";
     // Browser TypeError "Failed to fetch" is opaque — expand for operators.
     let hint = raw;
-    if (/failed to fetch|networkerror|load failed|network request failed/i.test(raw)) {
+    if (/failed to fetch|networkerror|load failed|network request failed|aborted|timed out/i.test(raw)) {
       hint = "网络请求失败（服务不可达、反向代理中断、或请求超时）。请检查 grokcli-2api 是否在线、端口/反代是否正确。";
     }
     const err = new Error(hint);
@@ -87,16 +87,26 @@ window.G2A = window.G2A || {};
 
   async function api(path, opts = {}) {
     let res;
+    const fetchOpts = { ...opts };
+    const timeoutMs = Math.max(0, Number(fetchOpts.timeoutMs || 0) || 0);
+    delete fetchOpts.timeoutMs;
+    let timeoutId = null;
+    if (timeoutMs > 0 && !fetchOpts.signal && typeof AbortController !== "undefined") {
+      const controller = new AbortController();
+      fetchOpts.signal = controller.signal;
+      timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    }
     try {
       res = await fetch(API_BASE + path, {
-        ...opts,
+        ...fetchOpts,
         credentials: "same-origin",
         headers: {
-          ...headers(!(opts.body instanceof FormData) && opts.method !== "GET"),
-          ...(opts.headers || {}),
+          ...headers(!(fetchOpts.body instanceof FormData) && fetchOpts.method !== "GET"),
+          ...(fetchOpts.headers || {}),
         },
       });
     } catch (cause) {
+      if (timeoutId !== null) clearTimeout(timeoutId);
       throw _networkError(path, cause);
     }
     let data = null;
@@ -111,9 +121,18 @@ window.G2A = window.G2A || {};
         data = text ? { detail: text.slice(0, 300) } : null;
       }
     } catch (e) {
-      if (e && e.html) throw e;
+      if (e && e.html) {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        throw e;
+      }
+      if (fetchOpts.signal && fetchOpts.signal.aborted) {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        throw _networkError(path, e);
+      }
       data = null;
     }
+    // Keep the deadline active until the response body is fully consumed.
+    if (timeoutId !== null) clearTimeout(timeoutId);
     if (!res.ok) {
       const fallback = res.status === 500
         ? "服务器内部错误 (500)"

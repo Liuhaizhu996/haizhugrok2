@@ -259,11 +259,8 @@ def compare_and_delete(k: str, expected: str) -> bool:
     try:
         return bool(c.eval(script, 1, k, expected))
     except Exception:
-        # Fallback: best-effort
-        cur = c.get(k)
-        if cur == expected:
-            c.delete(k)
-            return True
+        # Fail closed. A GET followed by DELETE has a TOCTOU window where the
+        # key can expire and be acquired by a new owner between both commands.
         return False
 
 
@@ -282,10 +279,8 @@ def renew_if_owner(k: str, expected: str, ttl_sec: float | int) -> bool:
     try:
         return bool(c.eval(script, 1, k, expected, str(max(1, int(ttl_sec)))))
     except Exception:
-        cur = c.get(k)
-        if cur == expected:
-            c.expire(k, max(1, int(ttl_sec)))
-            return True
+        # Fail closed for the same fencing reason as compare_and_delete().
+        # Extending a successor's lock would let the stale owner keep running.
         return False
 
 

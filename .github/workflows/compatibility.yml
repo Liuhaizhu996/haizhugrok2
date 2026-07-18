@@ -37,6 +37,20 @@ jobs:
           print("contracts ok", manifest.get("oracle", {}).get("version"))
           PY2
 
+  python-regressions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify generated admin assets
+        run: python scripts/build_admin_assets.py --check
+      - name: Run Python regression tests
+        run: python -m unittest discover -s tests -v
+      - name: Compile changed Python surfaces
+        run: python -m compileall -q grok2api scripts turnstile-solver tests
+
   go-foundation:
     runs-on: ubuntu-latest
     steps:
