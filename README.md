@@ -1,19 +1,23 @@
-# grokcli-2api
+# haizhugrok
+
+> `grokcli-2api` 高并发注册稳定性增强版。部署源码与镜像均来自
+> [`Liuhaizhu996/haizhugrok`](https://github.com/Liuhaizhu996/haizhugrok)，
+> 不会拉取原始上游代码。为兼容既有配置，容器名、Compose 服务名和程序内部名称仍保留 `grokcli-2api`。
 
 把 **Grok OIDC 登录态** 转成 **OpenAI / Anthropic 兼容 API**，并附带 Web 管理台：多 API Key、多账号轮询、设备码 / SSO / JSON 导入导出、协议注册。
 
 **当前版本：v2.0.1** · Docker 入口自动 migrate · 空库 schema_migrations 修复 · Go 主进程
 
-[![GHCR](https://img.shields.io/badge/ghcr.io-hm2899%2Fgrokcli--2api-blue)](https://github.com/users/HM2899/packages/container/package/grokcli-2api)
-[![Release](https://img.shields.io/github/v/release/HM2899/grokcli-2api?display_name=tag)](https://github.com/HM2899/grokcli-2api/releases)
+[![GHCR](https://img.shields.io/badge/ghcr.io-liuhaizhu996%2Fhaizhugrok-blue)](https://github.com/users/Liuhaizhu996/packages/container/package/haizhugrok)
+[![Build and push GHCR](https://github.com/Liuhaizhu996/haizhugrok/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/Liuhaizhu996/haizhugrok/actions/workflows/docker-publish.yml)
 
 | 镜像（全小写） | 说明 |
 |----------------|------|
-| `ghcr.io/hm2899/grokcli-2api:2.0.1` | 当前版本 |
-| `ghcr.io/hm2899/grokcli-2api:latest` | 最近 `v*` tag |
-| `ghcr.io/hm2899/grokcli-2api:edge` | `main` 最新 |
+| `ghcr.io/liuhaizhu996/haizhugrok:2.0.1` | 当前增强版 |
+| `ghcr.io/liuhaizhu996/haizhugrok:edge` | 本仓库 `main` 最新构建 |
 
-> **分支**：默认 `main`（Go 2.x）。纯 Python 快照在次要分支 [`python`](https://github.com/HM2899/grokcli-2api/tree/python)，发布时不会覆盖。
+> **分支**：本仓库默认 `main`，包含注册高负载卡顿修复。原始项目仅作为
+> [`upstream`](https://github.com/HM2899/grokcli-2api) 来源保留，不用于下面的部署命令。
 
 - **独立运行**：不依赖本地 Grok CLI / 浏览器 OAuth
 - **Hybrid 存储（默认强制）**：PostgreSQL 持久 + Redis 热状态 + 多 Worker
@@ -91,8 +95,8 @@
 ### 方式 A：Docker Compose（推荐）
 
 ```bash
-git clone https://github.com/HM2899/grokcli-2api.git
-cd grokcli-2api
+git clone https://github.com/Liuhaizhu996/haizhugrok.git
+cd haizhugrok
 cp .env.example .env
 # 编辑 .env：至少改 GROK2API_ADMIN_PASSWORD；生产请改 Postgres 密码
 
@@ -165,19 +169,25 @@ DATABASE_URL=postgresql://grok2api:grok2api@postgres:5432/grok2api
 
 ### 方式 B：GHCR 镜像（注意小写）
 
-Docker / GHCR **镜像名必须全小写**。仓库 owner 可能是 `HM2899`，但拉取时要用：
+Docker / GHCR **镜像名必须全小写**。本增强版镜像固定使用：
 
 ```text
-ghcr.io/hm2899/grokcli-2api
+ghcr.io/liuhaizhu996/haizhugrok
 ```
 
-**错误示例（会拉失败）：** `ghcr.io/HM2899/grokcli-2api`
+当前仓库和 GHCR 包为 private 时，必须先用具备 `read:packages`（私有仓库同时需要 `repo`）权限的 GitHub Token 登录：
+
+```bash
+echo "$GITHUB_TOKEN" | docker login ghcr.io -u YOUR_GITHUB_USERNAME --password-stdin
+```
+
+**错误示例（会拉到上游旧项目）：** `ghcr.io/hm2899/grokcli-2api`
 **正确示例：**
 
 ```bash
-docker pull ghcr.io/hm2899/grokcli-2api:2.0.1
-# 或
-docker pull ghcr.io/hm2899/grokcli-2api:latest
+docker pull ghcr.io/liuhaizhu996/haizhugrok:2.0.1
+# 或跟随本仓库 main 最新构建
+docker pull ghcr.io/liuhaizhu996/haizhugrok:edge
 ```
 
 最小 compose 示例（内联 redis + postgres，**不要**给 DB 映射宿主机端口）：
@@ -214,7 +224,7 @@ services:
       retries: 10
 
   grokcli-2api:
-    image: ghcr.io/hm2899/grokcli-2api:2.0.1
+    image: ghcr.io/liuhaizhu996/haizhugrok:2.0.1
     ports:
       # 只映射应用；不要给 postgres/redis 加 ports
       - "3000:3000"
@@ -241,12 +251,6 @@ services:
 
 volumes:
   grok2api_pg:
-```
-
-若包为 private，需先登录：
-
-```bash
-echo "$GITHUB_TOKEN" | docker login ghcr.io -u YOUR_GITHUB_USERNAME --password-stdin
 ```
 
 ### 必要环境变量
@@ -510,11 +514,11 @@ gh run list --workflow=docker-publish.yml --limit 3
 成功后拉取（**必须小写**）：
 
 ```bash
-docker pull ghcr.io/hm2899/grokcli-2api:2.0.1
-docker pull ghcr.io/hm2899/grokcli-2api:latest
+docker pull ghcr.io/liuhaizhu996/haizhugrok:2.0.1
+docker pull ghcr.io/liuhaizhu996/haizhugrok:edge
 ```
 
-CI 会把 `github.repository` 强制转成小写后再推送，避免 `HM2899` 大小写导致 `docker pull` 失败。
+CI 会把 `github.repository` 强制转成小写后再推送，因此镜像路径固定为 `ghcr.io/liuhaizhu996/haizhugrok`。
 `docker-publish.yml` 在 tag 推送时还会校验 `v*` 与 `APP_VERSION` 一致。
 
 **不要提交**：`.env`、`data/`、`docker-compose.override.yml`、`docker-rebuild.local.sh`、密钥与本地 SSO 备份、`bin/` 本地二进制。
@@ -748,10 +752,10 @@ docker-compose.yml                       # redis + postgres（内网）+ app
 - **v1.9.47**：Turnstile 懒加载 + 空闲回收；默认 workers=2
 - **v1.9.46**：Cloudflare Temp Email；续期软禁用；流式加固
 - **v1.9.45–1.9.38**：YYDS 域名、任务日志、JSON/SSO 进度、内联 hybrid 等
-- 更早变更见 [GitHub Releases](https://github.com/HM2899/grokcli-2api/releases)
+- 上游更早的历史变更见 [HM2899/grokcli-2api Releases](https://github.com/HM2899/grokcli-2api/releases)；本增强版以当前仓库提交记录为准。
 
 > 镜像 tag 与 `grok2api/app.py` 的 `APP_VERSION` / `internal/buildinfo.Version` 一致（当前 **2.0.1**）。
-> 拉取路径固定 **`ghcr.io/hm2899/grokcli-2api`**（全小写）。
+> 本增强版拉取路径固定为 **`ghcr.io/liuhaizhu996/haizhugrok`**（全小写）。
 
 ## License
 
