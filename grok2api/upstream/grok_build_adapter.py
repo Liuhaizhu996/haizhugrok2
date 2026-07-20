@@ -16,8 +16,10 @@ Legacy browser (DrissionPage) and grpc-session registration engines were removed
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import queue
 import secrets
 import sys
 import threading
@@ -26,12 +28,36 @@ import uuid
 from pathlib import Path
 from typing import Any, Mapping
 
+
+class _DuePriorityQueue(
+    queue.PriorityQueue[tuple[float, int, str, tuple[str, ...]]]
+):
+    """Priority queue whose consumers never remove an item before it is due."""
+
+    def get_due(self) -> tuple[float, int, str, tuple[str, ...]]:
+        # ``PriorityQueue.get()`` would let all workers remove far-future items
+        # and sleep, starving a newly submitted immediate probe. Peek under the
+        # queue's own condition and only remove the current head when due. A put
+        # notifies this condition, so a newer earlier deadline preempts the wait.
+        with self.not_empty:
+            while True:
+                while not self._qsize():
+                    self.not_empty.wait()
+                item = self.queue[0]
+                remaining = float(item[0]) - time.monotonic()
+                if remaining > 0:
+                    self.not_empty.wait(timeout=min(0.5, remaining))
+                    continue
+                item = self._get()
+                self.not_full.notify()
+                return item
+
 # This file lives at grok2api/upstream/; repo root is two levels up.
 ROOT = Path(__file__).resolve().parents[2]
 GBA = ROOT / "grok-build-auth"
 DATA_DIR = ROOT / "data"
 REGISTER_SSO_DIR = DATA_DIR / "register_sso"
-ADAPTER_BUILD = "v2.0.1-reg-stall-guard"
+ADAPTER_BUILD = "v2.1.0-node-proxy-bridge"
 # Newly registered accounts often need a short settle window before probe.
 # This is an immutable process-start default. Each admitted registration freezes
 # its own value so concurrent requests cannot redirect an already-running job.
@@ -102,9 +128,41 @@ _batches: dict[str, dict[str, Any]] = {}
 _lock = threading.RLock()
 # batch_id -> True while a local ThreadPool spawner is alive in THIS process.
 _active_batch_runners: dict[str, bool] = {}
-# Local captcha solver is process-local and can collapse under fan-out; serialize
-# the createTask/getTaskResult handshake across registration workers.
-_local_captcha_lock = threading.RLock()
+try:
+    _REGISTRATION_PROBE_QUEUE_MAX = max(
+        128,
+        min(
+            20_000,
+            int(os.environ.get("GROK2API_REG_ASYNC_PROBE_QUEUE", "8192") or 8192),
+        ),
+    )
+except (TypeError, ValueError):
+    _REGISTRATION_PROBE_QUEUE_MAX = 8192
+_registration_probe_queue = _DuePriorityQueue(
+    maxsize=_REGISTRATION_PROBE_QUEUE_MAX
+)
+_registration_probe_sequence = itertools.count()
+_registration_probe_pending: set[str] = set()
+_registration_probe_workers_lock = threading.Lock()
+_registration_probe_workers_started = 0
+# Match registration-side captcha admission to the inline solver's browser
+# pool. A single global lock wasted TURNSTILE_THREAD>1 and made high-load jobs
+# look stuck in the local-captcha queue.
+try:
+    LOCAL_CAPTCHA_INFLIGHT = max(
+        1,
+        min(
+            16,
+            int(
+                os.environ.get("GROK2API_LOCAL_CAPTCHA_INFLIGHT")
+                or os.environ.get("TURNSTILE_THREAD")
+                or "3"
+            ),
+        ),
+    )
+except (TypeError, ValueError):
+    LOCAL_CAPTCHA_INFLIGHT = 3
+_local_captcha_slots = threading.BoundedSemaphore(LOCAL_CAPTCHA_INFLIGHT)
 _local_captcha_waiters_lock = threading.Lock()
 _local_captcha_waiters = 0
 try:
@@ -740,6 +798,13 @@ def _compact_session(sess: dict[str, Any]) -> dict[str, Any]:
     out.pop("_receiver", None)
     out.pop("password", None)
     out.pop("yescaptcha_key", None)
+    if out.get("proxy"):
+        try:
+            from grok2api.upstream.proxy_pool import _mask_proxy_url
+
+            out["proxy"] = _mask_proxy_url(str(out.get("proxy") or ""))
+        except Exception:
+            out["proxy"] = "***"
     # Prefer explicit imported ids; fall back to auth_json summary for UI/logs.
     imported_ids = list(out.get("imported_account_ids") or [])
     imported_accounts = list(out.get("imported_accounts") or [])
@@ -767,6 +832,55 @@ def _compact_session(sess: dict[str, Any]) -> dict[str, Any]:
     # Drop full auth payload from list/poll responses (secrets).
     out.pop("auth_json", None)
     return out
+
+
+def _public_reg_config(value: Any) -> dict[str, Any]:
+    """Return batch config metadata without proxy/captcha credentials."""
+    cfg = dict(value or {}) if isinstance(value, dict) else {}
+    # Keep this deny-list broader than today's batch snapshot schema.  Batch
+    # payloads are durable and older/newer workers may include provider-specific
+    # credentials that must never be reflected by list/poll APIs.
+    for key in (
+        "yescaptcha_key",
+        "moemail_api_key",
+        "api_key",
+        "yyds_api_key",
+        "gptmail_api_key",
+        "cfmail_api_key",
+        "proxy_username",
+        "proxy_password",
+    ):
+        cfg.pop(key, None)
+    raw_proxy = str(cfg.get("proxy") or "").strip()
+    if not raw_proxy:
+        return cfg
+    try:
+        from grok2api.upstream.proxy_nodes import split_import_text
+
+        entries = split_import_text(raw_proxy)
+    except Exception:
+        entries = [raw_proxy]
+    previews: list[str] = []
+    for item in entries[:8]:
+        try:
+            from grok2api.upstream.proxy_nodes import (
+                is_proxy_node_uri,
+                parse_proxy_node,
+            )
+            from grok2api.upstream.proxy_pool import _mask_proxy_url
+
+            previews.append(
+                parse_proxy_node(item).masked
+                if is_proxy_node_uri(item)
+                else _mask_proxy_url(item)
+            )
+        except Exception:
+            previews.append("***")
+    cfg["proxy"] = ""
+    cfg["proxy_set"] = True
+    cfg["proxy_count"] = len(entries)
+    cfg["proxy_preview"] = previews
+    return cfg
 
 
 def ensure_xconsole() -> None:
@@ -1046,6 +1160,8 @@ def wait_for_local_solver(
                     progress(
                         f"本地过盾已就绪 url={base} waited={last['waited_sec']}s"
                     )
+                except _RegCancelled:
+                    raise
                 except Exception:
                     pass
             return last
@@ -1060,6 +1176,8 @@ def wait_for_local_solver(
         if progress:
             try:
                 progress(msg)
+            except _RegCancelled:
+                raise
             except Exception:
                 pass
         if attempt == 1 or attempt % 5 == 0:
@@ -1128,6 +1246,7 @@ def registration_available() -> dict[str, Any]:
                 captcha_ready if provider == "local" else bool(YESCAPTCHA_KEY)
             ),
             "moemail_configured": moemail_configured,
+            "local_captcha_inflight": LOCAL_CAPTCHA_INFLIGHT,
         }
         return out
     except Exception as e:  # noqa: BLE001
@@ -1150,6 +1269,7 @@ def registration_available() -> dict[str, Any]:
                 captcha_ready if provider == "local" else bool(YESCAPTCHA_KEY)
             ),
             "moemail_configured": moemail_configured,
+            "local_captcha_inflight": LOCAL_CAPTCHA_INFLIGHT,
         }
 
 
@@ -1350,26 +1470,40 @@ def _proxy_pool(
       2) env / outbound_proxy_config pool
       3) auto-discovered peer proxy (privoxy etc.)
     """
-    try:
-        from grok2api.upstream.proxy_pool import (
-            parse_proxy_pool,
-            get_outbound_proxy_source,
-            first_working_proxy,
-        )
+    from grok2api.upstream.proxy_pool import (
+        first_working_proxy,
+        get_outbound_proxy_source,
+        parse_proxy_pool,
+    )
 
+    explicit = bool((proxy_text or "").strip())
+    try:
         pool = parse_proxy_pool(
             proxy_text,
             username=username,
             password=password,
-            fallback_env=True,
+            fallback_env=not explicit,
         )
-        if pool:
-            return pool
-        # When registration form proxy is empty, reuse outbound pool text/auth.
+    except Exception as exc:
+        # Share links contain credentials; surface only the parser/core error,
+        # never the original input.  Most importantly, do not silently switch
+        # this job to a different proxy or direct egress.
+        raise RuntimeError(f"configured proxy pool is unusable: {exc}") from exc
+    if pool:
+        return pool
+    if explicit:
+        raise ValueError(
+            "configured proxy pool has no usable entries; supported direct "
+            "schemes are http/https/socks5 and node schemes are "
+            "ss/vmess/vless/trojan/hysteria2"
+        )
+
+    # When the registration form is empty, reuse the durable outbound pool.
+    try:
         src = get_outbound_proxy_source() or {}
         if src.get("enabled", True):
             pool = list(src.get("pool") or [])
-            if not pool:
+            if not pool and str(src.get("text") or "").strip():
                 pool = parse_proxy_pool(
                     src.get("text"),
                     username=src.get("username"),
@@ -1378,14 +1512,56 @@ def _proxy_pool(
                 )
             if pool:
                 return pool
-        auto = first_working_proxy()
-        if auto:
-            return [auto]
-    except Exception:
-        pass
-    # Fallback: treat as single proxy via classic normalizer.
-    one = (proxy_text or "").strip() or _proxy_url()
-    return [one] if one else []
+    except Exception as exc:
+        raise RuntimeError(f"saved proxy pool is unusable: {exc}") from exc
+
+    auto = first_working_proxy()
+    if auto:
+        return [auto]
+    return []
+
+
+def _durable_proxy_snapshot(
+    proxy_text: str | None,
+    pool: list[str],
+    *,
+    username: str | None = None,
+    password: str | None = None,
+) -> str:
+    """Persist share links, not ephemeral Mihomo loopback endpoints.
+
+    Direct entries are canonicalized with shared auth embedded so a resumed
+    batch does not depend on a separate mutable settings record.
+    """
+    raw = str(proxy_text or "").strip()
+    user = username
+    pwd = password
+    if not raw:
+        from grok2api.upstream.proxy_pool import get_outbound_proxy_source
+
+        source = get_outbound_proxy_source() or {}
+        raw = str(source.get("text") or source.get("proxy") or "").strip()
+        user = user if user is not None else source.get("proxy_username")
+        pwd = pwd if pwd is not None else source.get("proxy_password")
+    if not raw:
+        return "\n".join(str(item).strip() for item in pool if str(item).strip())
+
+    from grok2api.upstream.proxy_nodes import is_proxy_node_uri, split_import_text
+    from grok2api.upstream.proxy_pool import canonicalize_proxy_line
+
+    durable: list[str] = []
+    for entry in split_import_text(raw):
+        if is_proxy_node_uri(entry):
+            durable.append(entry)
+        else:
+            durable.append(
+                canonicalize_proxy_line(
+                    entry,
+                    username=None if user is None else str(user),
+                    password=None if pwd is None else str(pwd),
+                )
+            )
+    return "\n".join(durable)
 
 
 def _pick_proxy_from_pool(
@@ -1412,6 +1588,66 @@ def _pick_proxy_from_pool(
 # --------------------------------------------------------------------------- #
 # registration flow
 # --------------------------------------------------------------------------- #
+def _release_session_proxy_lease(
+    sid: str, sess: dict[str, Any] | None = None
+) -> None:
+    """Release a process-local Mihomo endpoint lease exactly once."""
+    endpoint = ""
+    with _lock:
+        current = _sessions.get(sid)
+        if isinstance(current, dict):
+            endpoint = str(current.pop("_managed_proxy_lease", "") or "")
+        if isinstance(sess, dict) and sess is not current:
+            # Always clear the stale local snapshot as well. Using ``or``
+            # short-circuiting here left its private field intact; a later
+            # outer-finally call could then release a second session's lease on
+            # the same node after Redis/admin polling replaced the map object.
+            stale_endpoint = str(sess.pop("_managed_proxy_lease", "") or "")
+            endpoint = endpoint or stale_endpoint
+    if not endpoint:
+        return
+    try:
+        from grok2api.upstream.proxy_nodes import release_managed_proxy_endpoint
+
+        release_managed_proxy_endpoint(endpoint)
+    except Exception:
+        # The bridge may already be shutting down. A failed release must not
+        # overwrite the registration result during process teardown.
+        pass
+
+
+def _fail_registration_before_worker_start(sid: str, exc: Exception) -> dict[str, Any]:
+    """Terminalize a prepared session when its worker thread cannot start."""
+    message = f"failed to start registration worker: {exc}"
+    snapshot: dict[str, Any] | None = None
+    with _lock:
+        current = _sessions.get(sid)
+        if isinstance(current, dict):
+            current["status"] = "error"
+            current["message"] = message
+            current["error"] = str(exc)
+            current["updated_at"] = _now()
+            current.pop("_receiver", None)
+            current.pop("_client", None)
+            snapshot = dict(current)
+    _release_session_proxy_lease(sid)
+    if snapshot is not None:
+        _mirror_reg_sess(sid, snapshot)
+        if not snapshot.get("batch_id"):
+            payload = _session_task_log_payload(snapshot)
+            _record_register_task(
+                task_id=payload["task_id"] or sid,
+                summary=payload["summary"],
+                status=payload["status"],
+                ok=False,
+                progress_done=payload["progress_done"],
+                progress_total=payload["progress_total"],
+                finished=True,
+                detail={**payload["detail"], "phase": "worker_start_failed"},
+            )
+    return {"ok": False, "id": sid or None, "status": "error", "error": message}
+
+
 def _prepare_registration_session(
     *,
     captcha_provider: str,
@@ -1434,6 +1670,23 @@ def _prepare_registration_session(
     if start_delay > 0:
         time.sleep(start_delay)
 
+    lease_endpoint = ""
+    try:
+        from grok2api.upstream.proxy_nodes import (
+            is_managed_proxy_endpoint,
+            retain_managed_proxy_endpoint,
+        )
+
+        if proxy and is_managed_proxy_endpoint(proxy):
+            if not retain_managed_proxy_endpoint(proxy):
+                return {
+                    "ok": False,
+                    "error": "selected node proxy endpoint expired before task start",
+                }
+            lease_endpoint = proxy
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"node proxy lease failed: {e}"}
+
     try:
         email, receiver = _make_email_receiver(
             api_key=moemail_api_key,
@@ -1444,6 +1697,13 @@ def _prepare_registration_session(
             mail_provider=mail_provider,
         )
     except Exception as e:  # noqa: BLE001
+        if lease_endpoint:
+            try:
+                from grok2api.upstream.proxy_nodes import release_managed_proxy_endpoint
+
+                release_managed_proxy_endpoint(lease_endpoint)
+            except Exception:
+                pass
         return {"ok": False, "error": str(e)}
 
     # xAI password rules: mix upper/lower/digit/symbol.
@@ -1473,6 +1733,9 @@ def _prepare_registration_session(
         "probe_delay_sec": _normalize_probe_delay(probe_delay_sec),
         # Keep receiver process-local only (not mirrored to Redis).
         "_receiver": receiver,
+        # Prevent LRU pool rotation from removing this listener until the
+        # registration worker exits. This field is never mirrored publicly.
+        "_managed_proxy_lease": lease_endpoint or None,
     }
     batch_snapshot: dict[str, Any] | None = None
     with _lock:
@@ -1530,6 +1793,7 @@ def _start_one_registration(
         sess = _sessions.get(sid) or {}
         receiver = sess.get("_receiver")
     if not sid or receiver is None:
+        _release_session_proxy_lease(sid, sess)
         return {"ok": False, "error": "registration session prepare failed"}
     with _lock:
         if sid in _sessions:
@@ -1597,12 +1861,17 @@ def _start_one_registration(
         finally:
             if admitted:
                 _release_reg_admission_once(admission_flag)
+            _release_session_proxy_lease(sid)
 
-    threading.Thread(
-        target=_run_single_admitted,
-        daemon=True,
-        name=f"gba-reg-{sid[-8:]}",
-    ).start()
+    try:
+        worker = threading.Thread(
+            target=_run_single_admitted,
+            daemon=True,
+            name=f"gba-reg-{sid[-8:]}",
+        )
+        worker.start()
+    except Exception as exc:  # noqa: BLE001
+        return _fail_registration_before_worker_start(sid, exc)
     with _lock:
         sess = _sessions.get(sid)
         if sess is None:
@@ -1736,11 +2005,33 @@ def start_registration(
     stagger = max(0, min(stagger, 10_000))
 
     # Build proxy pool once; each job picks one URL (rotation / random / sticky).
-    proxy_pool = _proxy_pool(
-        proxy,
-        username=proxy_username,
-        password=proxy_password,
-    )
+    try:
+        proxy_pool = _proxy_pool(
+            proxy,
+            username=proxy_username,
+            password=proxy_password,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)[:800], "proxy_error": True}
+    if provider != "local" and proxy_pool:
+        try:
+            from grok2api.upstream.proxy_nodes import is_managed_proxy_endpoint
+
+            has_local_node_bridge = any(
+                is_managed_proxy_endpoint(item) for item in proxy_pool
+            )
+        except Exception:
+            has_local_node_bridge = False
+        if has_local_node_bridge:
+            return {
+                "ok": False,
+                "proxy_error": True,
+                "error": (
+                    "ss/vmess/vless/trojan/hysteria2 nodes require the local "
+                    "Turnstile solver so captcha and registration share one "
+                    "egress IP; remote YesCaptcha cannot reach the loopback bridge"
+                ),
+            }
     try:
         from grok2api.config import XAI_PROXY_STRATEGY as _default_strat
     except Exception:
@@ -1771,8 +2062,21 @@ def start_registration(
         )
 
     batch_id = f"batch_{uuid.uuid4().hex[:12]}"
-    # Snapshot keeps the full multi-line text so resume / UI can re-parse the pool.
-    proxy_snapshot = (proxy or "\n".join(proxy_pool) or proxy_val or "").strip()
+    # Snapshot keeps original node share links so a process restart can rebuild
+    # Mihomo listeners instead of persisting dead 127.0.0.1 endpoints.
+    try:
+        proxy_snapshot = _durable_proxy_snapshot(
+            proxy,
+            proxy_pool,
+            username=proxy_username,
+            password=proxy_password,
+        ).strip()
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error": f"failed to snapshot proxy pool for resume: {exc}"[:800],
+            "proxy_error": True,
+        }
     reg_cfg = _snapshot_reg_config(
         captcha_provider=provider,
         captcha_endpoint=captcha_endpoint,
@@ -1955,7 +2259,34 @@ def _spawn_batch_runner(
             }
 
     # `proxy` may be multi-line pool text; expand once for this runner.
-    proxy_pool = _proxy_pool(proxy)
+    try:
+        proxy_pool = _proxy_pool(proxy)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error": str(exc)[:800],
+            "proxy_error": True,
+            "batch_id": bid,
+        }
+    if provider != "local" and proxy_pool:
+        try:
+            from grok2api.upstream.proxy_nodes import is_managed_proxy_endpoint
+
+            has_local_node_bridge = any(
+                is_managed_proxy_endpoint(item) for item in proxy_pool
+            )
+        except Exception:
+            has_local_node_bridge = False
+        if has_local_node_bridge:
+            return {
+                "ok": False,
+                "proxy_error": True,
+                "batch_id": bid,
+                "error": (
+                    "node proxy batches require captcha_provider=local to keep "
+                    "Turnstile and registration on the same egress IP"
+                ),
+            }
     try:
         from grok2api.config import XAI_PROXY_STRATEGY as _default_strat
     except Exception:
@@ -2035,6 +2366,7 @@ def _spawn_batch_runner(
         from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
         errors: list[str] = []
+        runner_error: Exception | None = None
         with _lock:
             _seed = dict(_batches.get(bid) or batch or {})
         finished = int(_seed.get("finished") or 0)
@@ -2138,13 +2470,6 @@ def _spawn_batch_runner(
                 if heartbeat_snapshot is not None:
                     _mirror_reg_batch(bid, heartbeat_snapshot)
 
-        renew_t = threading.Thread(
-            target=_renew_loop,
-            daemon=True,
-            name=f"gba-batch-lock-{bid[-8:]}",
-        )
-        renew_t.start()
-
         def _job(i: int) -> dict[str, Any]:
             # Honour batch-level stop before creating more mailboxes.
             if _batch_cancel_requested():
@@ -2222,10 +2547,12 @@ def _spawn_batch_runner(
             if cancel_snapshot is not None:
                 _mirror_reg_sess(sid, cancel_snapshot)
             if cancelled_before_start:
+                _release_session_proxy_lease(sid)
                 return cancelled_result
             if started_snapshot is not None:
                 _mirror_reg_sess(sid, started_snapshot)
             if not sid or receiver is None:
+                _release_session_proxy_lease(sid, sess)
                 return {"ok": False, "error": "registration session prepare failed", "id": sid}
             # Cross-batch admission control: many resumed batches otherwise all
             # run concurrency=8 and overwhelm local captcha + device-flow.
@@ -2278,6 +2605,7 @@ def _spawn_batch_runner(
             finally:
                 if admitted:
                     _release_reg_admission_once(admission_flag)
+                _release_session_proxy_lease(sid)
                 with _lock:
                     if sid in _sessions:
                         _sessions[sid].pop("_receiver", None)
@@ -2341,8 +2669,17 @@ def _spawn_batch_runner(
             if progress_snapshot is not None:
                 _mirror_reg_batch(bid, progress_snapshot)
 
+        target_total = int((_load_reg_batch(bid) or {}).get("count") or remaining)
         try:
-            target_total = int((_load_reg_batch(bid) or {}).get("count") or remaining)
+            # Thread creation can fail under process/thread quota pressure. Keep
+            # it inside the runner finalizer so the batch never stays "running"
+            # with a leaked fencing claim.
+            renew_t = threading.Thread(
+                target=_renew_loop,
+                daemon=True,
+                name=f"gba-batch-lock-{bid[-8:]}",
+            )
+            renew_t.start()
             with ThreadPoolExecutor(
                 max_workers=workers, thread_name_prefix=f"gba-batch-{bid[-6:]}"
             ) as pool:
@@ -2402,6 +2739,9 @@ def _spawn_batch_runner(
                     # If cancelled, do not submit more jobs even if capacity frees.
                     if _batch_cancel_requested():
                         continue
+        except Exception as exc:  # noqa: BLE001
+            runner_error = exc
+            errors.append(f"runner infrastructure failure: {exc}")
         finally:
             stop_renew = True
             # Best-effort cancel of any leftover futures (usually empty now).
@@ -2444,6 +2784,14 @@ def _spawn_batch_runner(
                         b["message"] = (
                             f"stopped {finished}/{target_total} "
                             f"(ok={ok_n} fail={fail_n} cancel={cancel_n}, threads={workers})"
+                        )
+                    elif runner_error is not None:
+                        b["status"] = "partial" if (ok_n or cancel_n) else "error"
+                        b["error"] = str(runner_error)
+                        b["message"] = (
+                            f"runner failed {finished}/{target_total} "
+                            f"(ok={ok_n} fail={fail_n} cancel={cancel_n}, threads={workers}): "
+                            f"{runner_error}"
                         )
                     elif cancel_n and not ok_n and not fail_n:
                         b["status"] = "cancelled"
@@ -2498,11 +2846,45 @@ def _spawn_batch_runner(
                 )
             _release_batch_runner(bid, lock_token)
 
-    threading.Thread(
-        target=_run_batch,
-        daemon=True,
-        name=f"gba-batch-{bid[-8:]}",
-    ).start()
+    try:
+        batch_thread = threading.Thread(
+            target=_run_batch,
+            daemon=True,
+            name=f"gba-batch-{bid[-8:]}",
+        )
+        batch_thread.start()
+    except Exception as exc:  # noqa: BLE001
+        message = f"failed to start batch runner: {exc}"
+        failed_snapshot: dict[str, Any] | None = None
+        with _lock:
+            current = _batches.get(bid)
+            if current is not None:
+                current["status"] = "error"
+                current["error"] = str(exc)
+                current["message"] = message
+                current["runner_alive"] = False
+                current["inflight"] = 0
+                current["updated_at"] = _now()
+                failed_snapshot = dict(current)
+        if failed_snapshot is not None:
+            _mirror_reg_batch(bid, failed_snapshot)
+            _record_register_task(
+                task_id=bid,
+                summary=message,
+                status="error",
+                ok=False,
+                progress_done=int(failed_snapshot.get("finished") or 0),
+                progress_total=int(failed_snapshot.get("count") or remaining),
+                finished=True,
+                detail={
+                    "batch_id": bid,
+                    "phase": "runner_start_failed",
+                    "error": str(exc),
+                    "adapter_build": ADAPTER_BUILD,
+                },
+            )
+        _release_batch_runner(bid, lock_token)
+        return {"ok": False, "batch_id": bid, "error": message}
 
     return {
         "ok": True,
@@ -2511,6 +2893,188 @@ def _spawn_batch_runner(
         "concurrency": workers,
         "message": f"started batch {bid}: remaining={remaining} threads={workers}",
     }
+
+
+def _probe_registered_accounts(imported_ids: list[str]) -> list[dict[str, Any]]:
+    """Run the best-effort post-import model probe and return compact results."""
+    probe_summaries: list[dict[str, Any]] = []
+    try:
+        import grok2api.pool.model_health as model_health
+
+        for aid in imported_ids:
+            try:
+                result = model_health.probe_single_account(
+                    aid, None, auto_disable=True, source="register"
+                )
+                detail = result.get("result") if isinstance(result, dict) else None
+                if not isinstance(detail, dict):
+                    detail = result if isinstance(result, dict) else {}
+                err_text = (
+                    detail.get("error")
+                    or detail.get("message")
+                    or (result.get("error") if isinstance(result, dict) else None)
+                    or ""
+                )
+                latency = (
+                    detail.get("latency_ms")
+                    or detail.get("elapsed_ms")
+                    or detail.get("duration_ms")
+                )
+                probe_summaries.append(
+                    {
+                        "account_id": aid,
+                        "ok": bool(
+                            result.get("ok") if isinstance(result, dict) else False
+                        ),
+                        "model": detail.get("model")
+                        or (result.get("model") if isinstance(result, dict) else None),
+                        "error": str(err_text)[:180] if err_text else None,
+                        "latency_ms": latency,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                probe_summaries.append(
+                    {"account_id": aid, "ok": False, "error": str(exc)[:180]}
+                )
+    except Exception as exc:  # noqa: BLE001
+        probe_summaries.append(
+            {
+                "account_id": None,
+                "ok": False,
+                "error": f"probe module error: {exc}"[:180],
+            }
+        )
+    return probe_summaries
+
+
+def _publish_scheduled_registration_probe(
+    sid: str, probe_summaries: list[dict[str, Any]]
+) -> None:
+    """Attach async probe output without moving an imported session backwards."""
+    probe = {
+        "status": "done",
+        "count": len(probe_summaries),
+        "ok": sum(1 for item in probe_summaries if item.get("ok")),
+        "fail": sum(1 for item in probe_summaries if not item.get("ok")),
+        "results": probe_summaries,
+    }
+    snapshot: dict[str, Any] | None = None
+    with _lock:
+        current = _sessions.get(sid)
+        if isinstance(current, dict):
+            current["probe"] = probe
+            current["updated_at"] = _now()
+            if str(current.get("status") or "").lower() in {
+                "imported",
+                "success",
+                "completed",
+            }:
+                current["message"] = (
+                    f"imported; async probe ok={probe['ok']} fail={probe['fail']} "
+                    f"[{ADAPTER_BUILD}]"
+                )
+            snapshot = dict(current)
+    if snapshot is not None:
+        _mirror_reg_sess(sid, snapshot)
+
+
+def _schedule_registration_probe(
+    sid: str, imported_ids: list[str], delay: float
+) -> dict[str, Any]:
+    """Queue post-import probing on a small fixed daemon pool.
+
+    A daemon thread per account merely moves the high-load stall into OS thread
+    exhaustion. The fixed workers bound resource usage; delayed probes may run
+    later than requested when the queue is busy, which is safe for this
+    best-effort health check.
+    """
+    global _registration_probe_workers_started
+
+    try:
+        desired_workers = max(
+            1,
+            min(
+                8,
+                int(os.environ.get("GROK2API_REG_ASYNC_PROBE_WORKERS", "2") or 2),
+            ),
+        )
+    except (TypeError, ValueError):
+        desired_workers = 2
+
+    def _queue_worker() -> None:
+        while True:
+            _due_at, _sequence, queued_sid, queued_ids = (
+                _registration_probe_queue.get_due()
+            )
+            try:
+                summaries = _probe_registered_accounts(list(queued_ids))
+            except Exception as exc:  # noqa: BLE001
+                summaries = [
+                    {
+                        "account_id": None,
+                        "ok": False,
+                        "error": f"async probe failed: {exc}"[:180],
+                    }
+                ]
+            try:
+                _publish_scheduled_registration_probe(queued_sid, summaries)
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[registration] async probe publish failed for "
+                    f"{queued_sid}: {exc}"
+                )
+            finally:
+                with _registration_probe_workers_lock:
+                    _registration_probe_pending.discard(queued_sid)
+                _registration_probe_queue.task_done()
+
+    start_error = ""
+    with _registration_probe_workers_lock:
+        while _registration_probe_workers_started < desired_workers:
+            slot = _registration_probe_workers_started + 1
+            try:
+                worker = threading.Thread(
+                    target=_queue_worker,
+                    daemon=True,
+                    name=f"gba-probe-worker-{slot}",
+                )
+                worker.start()
+            except Exception as exc:  # noqa: BLE001
+                start_error = str(exc)
+                break
+            _registration_probe_workers_started += 1
+        available = _registration_probe_workers_started > 0
+    if not available:
+        return {
+            "scheduled": False,
+            "error": (start_error or "no async probe worker available")[:180],
+        }
+    delay_value = _normalize_probe_delay(delay)
+    with _registration_probe_workers_lock:
+        if sid in _registration_probe_pending:
+            return {
+                "scheduled": True,
+                "deduplicated": True,
+                "delay_sec": delay_value,
+            }
+        _registration_probe_pending.add(sid)
+    try:
+        _registration_probe_queue.put_nowait(
+            (
+                time.monotonic() + delay_value,
+                next(_registration_probe_sequence),
+                sid,
+                tuple(imported_ids),
+            )
+        )
+    except queue.Full:
+        with _registration_probe_workers_lock:
+            _registration_probe_pending.discard(sid)
+        return {
+            "scheduled": False,
+            "error": f"async probe queue is full ({_REGISTRATION_PROBE_QUEUE_MAX})",
+        }
+    return {"scheduled": True, "delay_sec": delay_value}
 
 
 def _run_registration(
@@ -2538,6 +3102,7 @@ def _run_registration(
         # Another worker may hold the durable copy; still try to load.
         sess = _load_reg_sess(sid)
     if not sess:
+        _release_session_proxy_lease(sid)
         return
     job_probe_delay = _normalize_probe_delay(
         probe_delay_sec
@@ -2678,6 +3243,7 @@ def _run_registration(
     password = sess.get("password") or ""
     if not password:
         update("error", "missing password for registration session", error="missing password")
+        _release_session_proxy_lease(sid, sess)
         return
     sess["email"] = email
     client = None
@@ -2760,6 +3326,9 @@ def _run_registration(
             on_progress=_turnstile_progress,
             # Local: no cloud fallback. YesCaptcha: allow cn/global peer fallback.
             auto_fallback_endpoint=auto_fallback,
+            # Inline solver receives this exact endpoint in createTask, keeping
+            # Turnstile and all registration HTTP calls on one egress IP.
+            proxy=proxy or None,
         )
         print(
             f"[grok-build-auth] turnstile provider={provider} website_url={website_url} "
@@ -2790,8 +3359,8 @@ def _run_registration(
             if provider != "local":
                 return solver.solve_turnstile(**kwargs)
 
-            # Keep the local path single-flight, but never let a poisoned solver
-            # hold every registration worker forever.
+            # Bound local captcha concurrency to the browser pool, but never
+            # let a poisoned solver hold every registration worker forever.
             wait_started = time.monotonic()
             last_beat = 0.0
             waiter_registered = True
@@ -2816,7 +3385,7 @@ def _run_registration(
                             f"(limit={LOCAL_CAPTCHA_QUEUE_TIMEOUT_SEC:.0f}s)"
                         )
 
-                    acquired = _local_captcha_lock.acquire(
+                    acquired = _local_captcha_slots.acquire(
                         timeout=min(5.0, max(0.1, remaining))
                     )
                     if not acquired:
@@ -2867,7 +3436,7 @@ def _run_registration(
                                 _note_reg_pressure(f"local captcha: {exc}")
                             raise
                     finally:
-                        _local_captcha_lock.release()
+                        _local_captcha_slots.release()
             finally:
                 if waiter_registered:
                     with _local_captcha_waiters_lock:
@@ -3335,7 +3904,12 @@ def _run_registration(
         )
         import scripts.sso_to_auth_json as sso_import
 
-        token = sso_import.sso_to_token(sso)
+        # Keep the device-flow conversion on the exact same per-job endpoint.
+        # Re-selecting from the global pool here changes egress IP halfway
+        # through signup and is especially harmful for node bridges.
+        # Empty string intentionally freezes a direct job. None means
+        # "re-resolve the global pool" and could change egress mid-flow.
+        token = sso_import.sso_to_token(sso, proxy=proxy)
         if not token or not token.get("access_token"):
             _note_reg_pressure("device-flow conversion failed", pause_sec=10)
             raise RuntimeError(
@@ -3523,14 +4097,61 @@ def _run_registration(
                     "total": len(imported_ids),
                 }
                 print(f"[grok-build-auth] WARN: CLIProxyAPI auto-push failed: {e}")
-        # Auto probe newly imported accounts so they are validated in the pool.
-        # Release global admission BEFORE the settle sleep so bulk jobs don't
-        # hold scarce inflight slots during this job's frozen settle delay.
+        # Registration/device-flow traffic is complete. Release both admission
+        # and the node listener before post-import health checks: model probes
+        # use the durable outbound policy, not this registration-only endpoint.
         if admission_flag is not None:
             _release_reg_admission_once(admission_flag)
+        _release_session_proxy_lease(sid, sess)
+
+        # A delayed probe must not occupy one of the bounded batch executor
+        # workers. Otherwise every successful wave stalls for the default 30s
+        # settle delay before the next queued registration can even start.
+        delay = job_probe_delay
+        if imported_ids and sess.get("batch_id"):
+            pending_probe = {
+                "status": "scheduled",
+                "scheduled": True,
+                "delay_sec": delay,
+                "count": len(imported_ids),
+                "ok": 0,
+                "fail": 0,
+                "results": [],
+            }
+            sess["probe"] = pending_probe
+            update(
+                "imported",
+                f"imported via sso_to_auth_json "
+                f"({len(imported_ids)} account(s)); async probe scheduled "
+                f"after {int(delay)}s [{ADAPTER_BUILD}]",
+                imported_account_ids=imported_ids,
+                imported_accounts=imported_accounts,
+                probe=pending_probe,
+            )
+            scheduled = _schedule_registration_probe(sid, imported_ids, delay)
+            if not scheduled.get("scheduled"):
+                failed_probe = {
+                    "status": "schedule_error",
+                    "scheduled": False,
+                    "count": len(imported_ids),
+                    "ok": 0,
+                    "fail": len(imported_ids),
+                    "results": [],
+                    "error": scheduled.get("error") or "probe thread failed to start",
+                }
+                sess["probe"] = failed_probe
+                update(
+                    "imported",
+                    f"imported via sso_to_auth_json ({len(imported_ids)} account(s)); "
+                    f"async probe could not start [{ADAPTER_BUILD}]",
+                    imported_account_ids=imported_ids,
+                    imported_accounts=imported_accounts,
+                    probe=failed_probe,
+                )
+            return
+
         probe_summaries: list[dict[str, Any]] = []
         if imported_ids:
-            delay = job_probe_delay
             if delay > 0:
                 update(
                     "probing",
@@ -3567,55 +4188,9 @@ def _run_registration(
                 imported_accounts=imported_accounts,
                 probe_delay_sec=delay,
             )
-            try:
-                import grok2api.pool.model_health as model_health
-
-                for aid in imported_ids:
-                    try:
-                        pr = model_health.probe_single_account(
-                            aid, None, auto_disable=True, source="register"
-                        )
-                        detail = pr.get("result") if isinstance(pr, dict) else None
-                        if not isinstance(detail, dict):
-                            detail = pr if isinstance(pr, dict) else {}
-                        err_text = (
-                            detail.get("error")
-                            or detail.get("message")
-                            or (pr.get("error") if isinstance(pr, dict) else None)
-                            or ""
-                        )
-                        latency = (
-                            detail.get("latency_ms")
-                            or detail.get("elapsed_ms")
-                            or detail.get("duration_ms")
-                        )
-                        probe_summaries.append(
-                            {
-                                "account_id": aid,
-                                "ok": bool(pr.get("ok") if isinstance(pr, dict) else False),
-                                "model": detail.get("model")
-                                or (pr.get("model") if isinstance(pr, dict) else None),
-                                "error": (str(err_text)[:180] if err_text else None),
-                                "latency_ms": latency,
-                            }
-                        )
-                    except Exception as pe:  # noqa: BLE001
-                        probe_summaries.append(
-                            {
-                                "account_id": aid,
-                                "ok": False,
-                                "error": str(pe)[:180],
-                            }
-                        )
-            except Exception as pe:  # noqa: BLE001
-                probe_summaries.append(
-                    {
-                        "account_id": None,
-                        "ok": False,
-                        "error": f"probe module error: {pe}"[:180],
-                    }
-                )
+            probe_summaries = _probe_registered_accounts(imported_ids)
         sess["probe"] = {
+            "status": "done",
             "count": len(probe_summaries),
             "ok": sum(1 for p in probe_summaries if p.get("ok")),
             "fail": sum(1 for p in probe_summaries if not p.get("ok")),
@@ -3665,6 +4240,7 @@ def _run_registration(
             if cancel_snapshot is not None:
                 _mirror_reg_sess(sid, cancel_snapshot)
     finally:
+        _release_session_proxy_lease(sid, sess)
         if client is not None:
             try:
                 client.close()
@@ -4405,11 +4981,18 @@ def _ensure_registration_watchdog() -> None:
                 print(f"[registration] watchdog error: {e}")
             time.sleep(REG_WATCHDOG_SEC)
 
-    threading.Thread(
-        target=_loop,
-        daemon=True,
-        name="gba-reg-watchdog",
-    ).start()
+    try:
+        watchdog = threading.Thread(
+            target=_loop,
+            daemon=True,
+            name="gba-reg-watchdog",
+        )
+        watchdog.start()
+    except Exception as exc:  # noqa: BLE001
+        # Allow the next successful registration request to retry startup.
+        with _reg_watchdog_lock:
+            _reg_watchdog_started = False
+        print(f"[registration] watchdog thread start failed: {exc}")
 
 
 def stop_registration_session(session_id: str) -> dict[str, Any]:
@@ -4681,6 +5264,7 @@ def list_registration_sessions() -> dict[str, Any]:
             ):
                 stats["batch_status"] = "cancelled"
         item = {**b, **stats}
+        item["reg_config"] = _public_reg_config(item.get("reg_config"))
         bst = str(stats.get("batch_status") or "").lower()
         cur = str(b.get("status") or "").lower()
         if bst and (
@@ -5005,6 +5589,7 @@ def get_registration_batch(batch_id: str) -> dict[str, Any] | None:
         "sessions_limit": MAX_BATCH_SESSIONS,
         "sessions_truncated": len(sids) > MAX_BATCH_SESSIONS,
     }
+    out["reg_config"] = _public_reg_config(out.get("reg_config"))
     # Surface effective status for older UIs that only read `status`.
     if stats.get("batch_status"):
         # Don't clobber an explicit cooperative "stopping" marker while workers live.

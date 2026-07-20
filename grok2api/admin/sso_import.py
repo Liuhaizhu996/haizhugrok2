@@ -395,8 +395,21 @@ def _run_sso_import_job(
             "sso_hint": (sso[:12] + "...") if len(sso) > 12 else sso,
         }
         try:
+            # Freeze one endpoint for the complete device-code flow. Re-picking
+            # per request can move device/code, approve and token polling across
+            # different egress IPs under round-robin load.
+            from grok2api.upstream.proxy_pool import resolve_proxy_for_request
+
+            job_proxy = resolve_proxy_for_request(
+                fallback_env=True,
+                index=i - 1,
+            )
             # quiet=True: less stdout lock contention under multi-thread import
-            token = _sso_script().sso_to_token(sso, quiet=True)
+            token = _sso_script().sso_to_token(
+                sso,
+                quiet=True,
+                proxy=job_proxy or "",
+            )
             if not token:
                 item["status"] = "failed"
                 item["error"] = "device flow failed or invalid sso (often xAI rate limit; retry with lower concurrency)"
@@ -429,7 +442,7 @@ def _run_sso_import_job(
         except TypeError:
             # Older sso_to_token without quiet=
             try:
-                token = _sso_script().sso_to_token(sso)
+                token = _sso_script().sso_to_token(sso, proxy=job_proxy or "")
                 if not token:
                     item["status"] = "failed"
                     item["error"] = "device flow failed or invalid sso (often xAI rate limit; retry with lower concurrency)"

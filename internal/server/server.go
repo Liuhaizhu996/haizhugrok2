@@ -3431,7 +3431,10 @@ func serveRegistrationConfigGet(w http.ResponseWriter, r *http.Request, options 
 	if !requireAdminReadWrite(w, r, options, false) {
 		return
 	}
-	cfg, source := loadRegistrationConfig(r.Context(), options, true)
+	// Registration proxy node URIs and provider keys are credentials. Return
+	// masked placeholders to the browser; start/test handlers merge them with
+	// the server-side values when the placeholders are submitted unchanged.
+	cfg, source := loadRegistrationConfig(r.Context(), options, false)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"config": cfg,
@@ -3454,11 +3457,12 @@ func serveRegistrationConfigPut(w http.ResponseWriter, r *http.Request, options 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
 		return
 	}
-	cfg, err := saveRegistrationConfig(r.Context(), options, body, false)
+	_, err := saveRegistrationConfig(r.Context(), options, body, false)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
 		return
 	}
+	cfg, _ := loadRegistrationConfig(r.Context(), options, false)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"config":  cfg,
@@ -3466,7 +3470,10 @@ func serveRegistrationConfigPut(w http.ResponseWriter, r *http.Request, options 
 	})
 }
 
-func serveRegistrationProxyTest(w http.ResponseWriter, r *http.Request, options Options) {
+// serveRegistrationProxyTestLegacy is retained as a compatibility reference
+// for the old response shape. Routes use serveRegistrationProxyTest below,
+// which delegates parsing and node-core readiness to the Python sidecar.
+func serveRegistrationProxyTestLegacy(w http.ResponseWriter, r *http.Request, options Options) {
 	if !requireAdminReadWrite(w, r, options, true) {
 		return
 	}
@@ -3544,6 +3551,42 @@ func serveRegistrationProxyTest(w http.ResponseWriter, r *http.Request, options 
 	})
 }
 
+func serveRegistrationProxyTest(w http.ResponseWriter, r *http.Request, options Options) {
+	if !requireAdminReadWrite(w, r, options, true) {
+		return
+	}
+	client := registrationClient(options)
+	if client == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"detail": "registration proxy validator is unavailable",
+			"ok":     false,
+		})
+		return
+	}
+	var body map[string]any
+	decoder := json.NewDecoder(r.Body)
+	decoder.UseNumber()
+	if err := decoder.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	if body == nil {
+		body = map[string]any{}
+	}
+	merged := mergeRegistrationStartBody(r.Context(), options, body)
+	payload, err := client.ValidateProxies(r.Context(), map[string]any{
+		"proxy":          merged["proxy"],
+		"proxy_username": merged["proxy_username"],
+		"proxy_password": merged["proxy_password"],
+		"proxy_strategy": merged["proxy_strategy"],
+	})
+	if err != nil {
+		writeRegistrationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
 var registrationSecretKeys = map[string]struct{}{
 	"api_key":         {},
 	"moemail_api_key": {},
@@ -3551,6 +3594,8 @@ var registrationSecretKeys = map[string]struct{}{
 	"gptmail_api_key": {},
 	"cfmail_api_key":  {},
 	"yescaptcha_key":  {},
+	"proxy":           {},
+	"proxy_username":  {},
 	"proxy_password":  {},
 }
 
@@ -3597,6 +3642,17 @@ func saveRegistrationConfig(ctx context.Context, options Options, patch map[stri
 	}
 	// Merge patch: empty secrets keep previous; masked secrets keep previous.
 	for k, v := range patch {
+		// Proxy node URIs and shared auth embed credentials, so responses mask
+		// these fields. Unlike API keys, explicitly empty proxy fields must clear
+		// the saved pool/auth. A masked value still means "keep saved value".
+		if k == "proxy" || k == "proxy_username" || k == "proxy_password" {
+			s := strings.TrimSpace(fmt.Sprint(v))
+			if isMaskedSecret(s) {
+				continue
+			}
+			current[k] = s
+			continue
+		}
 		if _, isSecret := registrationSecretKeys[k]; isSecret {
 			s := strings.TrimSpace(fmt.Sprint(v))
 			if s == "" || isMaskedSecret(s) {

@@ -1879,6 +1879,12 @@ _REG_SECRET_KEYS = frozenset(
     }
 )
 
+# Proxy lists can contain complete share links (UUID/password/auth included),
+# and even ordinary proxy URLs may carry userinfo.  Treat all three fields as
+# secrets at public API boundaries while keeping the internal config unchanged.
+_PROXY_SECRET_KEYS = frozenset({"proxy", "proxy_username", "proxy_password"})
+_REG_PUBLIC_SECRET_KEYS = _REG_SECRET_KEYS | _PROXY_SECRET_KEYS
+
 _MAIL_PROVIDER_KEY_FIELDS = {
     "moemail": "moemail_api_key",
     "yyds": "yyds_api_key",
@@ -2305,9 +2311,9 @@ def get_registration_config(*, include_secrets: bool = True) -> dict[str, Any]:
     if include_secrets:
         return cfg
     public = dict(cfg)
-    for k in _REG_SECRET_KEYS:
+    for k in _REG_PUBLIC_SECRET_KEYS:
         if public.get(k):
-            public[k] = _mask_secret(str(public[k]))
+            public[k] = "****" if k in _PROXY_SECRET_KEYS else _mask_secret(str(public[k]))
             public[f"{k}_set"] = True
         else:
             public[k] = ""
@@ -2340,15 +2346,17 @@ def get_registration_config(*, include_secrets: bool = True) -> dict[str, Any]:
     public["mail_provider"] = mail_provider
     public["proxy_strategy"] = str(cfg.get("proxy_strategy") or "round_robin")
     try:
-        from grok2api.upstream.proxy_pool import pool_summary
+        from grok2api.upstream.proxy_pool import split_proxy_text
 
-        public["proxy_pool"] = pool_summary(
-            str(cfg.get("proxy") or ""),
-            username=str(cfg.get("proxy_username") or "") or None,
-            password=str(cfg.get("proxy_password") or "") or None,
-            strategy=str(cfg.get("proxy_strategy") or "round_robin"),
-            fallback_env=False,
-        )
+        # Public settings reads must be side-effect free.  Counting raw entries
+        # is enough here; parsing the pool would start the local node bridge.
+        proxy_lines = split_proxy_text(str(cfg.get("proxy") or ""))
+        public["proxy_pool"] = {
+            "enabled": bool(proxy_lines),
+            "count": len(proxy_lines),
+            "strategy": str(cfg.get("proxy_strategy") or "round_robin"),
+            "preview": [],
+        }
     except Exception:
         public["proxy_pool"] = {
             "enabled": bool(cfg.get("proxy")),
@@ -2391,6 +2399,10 @@ def set_registration_config(
     current_stored = _get_setting_value("registration_config", None)
     if not isinstance(current_stored, dict):
         current_stored = {}
+    current_effective = _normalize_registration_config(
+        current_stored,
+        merge_env=True,
+    )
 
     if replace:
         base: dict[str, Any] = {}
@@ -2422,12 +2434,23 @@ def set_registration_config(
         if key not in patch:
             continue
         val = patch.get(key)
+        if key in _PROXY_SECRET_KEYS:
+            s = "" if val is None else str(val).strip()
+            # Public APIs return masked placeholders for proxy node URIs and
+            # shared auth.  Submitting the placeholder means "not edited".
+            if _is_masked_secret(s):
+                base[key] = str(current_effective.get(key) or "").strip()
+                continue
+            # Unlike provider key fields, an explicit empty proxy/auth field is
+            # an intentional clear and must not be restored from DB or env.
+            base[key] = s
+            continue
         if key in _REG_SECRET_KEYS:
             s = "" if val is None else str(val).strip()
             # Masked UI value → keep previous secret.
             if _is_masked_secret(s):
-                if key in current_stored and current_stored.get(key):
-                    base[key] = current_stored[key]
+                if current_effective.get(key):
+                    base[key] = current_effective[key]
                 continue
             # Empty secret:
             # - active provider key / active api_key → clear (user deleted + saved)
@@ -3023,8 +3046,10 @@ def get_outbound_proxy_config(*, include_secrets: bool = True) -> dict[str, Any]
     if include_secrets:
         return cfg
     public = dict(cfg)
-    if public.get("proxy_password"):
-        public["proxy_password"] = _mask_secret(str(public.get("proxy_password") or ""))
+    for key in _PROXY_SECRET_KEYS:
+        value = str(public.get(key) or "").strip()
+        public[key] = "****" if value else ""
+        public[f"{key}_set"] = bool(value)
     return public
 
 
@@ -3040,6 +3065,7 @@ def set_outbound_proxy_config(
     current = _get_setting_value("outbound_proxy_config", None)
     if not isinstance(current, dict):
         current = {}
+    current_effective = _normalize_outbound_proxy_config(current, merge_env=True)
     base: dict[str, Any] = {} if replace else dict(current)
 
     if "enabled" in patch and patch.get("enabled") is not None:
@@ -3052,9 +3078,8 @@ def set_outbound_proxy_config(
         if val is None:
             continue
         s = str(val).strip() if not isinstance(val, bool) else str(val)
-        if key == "proxy_password" and _is_masked_secret(s):
-            if current.get("proxy_password"):
-                base["proxy_password"] = current["proxy_password"]
+        if key in _PROXY_SECRET_KEYS and _is_masked_secret(s):
+            base[key] = str(current_effective.get(key) or "").strip()
             continue
         # Empty string is intentional clear for proxy text / auth.
         base[key] = s
@@ -3304,9 +3329,10 @@ def update_runtime_settings(patch: dict[str, Any]) -> dict[str, Any]:
 
 def get_public_settings() -> dict[str, Any]:
     data = _load()
-    # Secrets stay full for admin session API (admin-auth only); UI masks display.
-    reg = get_registration_config(include_secrets=True)
-    outbound = get_outbound_proxy_config(include_secrets=True)
+    # Admin responses still cross a browser/API boundary: never return mailbox
+    # keys, captcha keys, node share links, or proxy authentication in plaintext.
+    reg = get_registration_config(include_secrets=False)
+    outbound = get_outbound_proxy_config(include_secrets=False)
     try:
         from grok2api.upstream.proxy_pool import outbound_pool_public_summary
 

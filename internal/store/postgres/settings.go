@@ -43,6 +43,8 @@ func (c *Connector) PublicSettings(ctx context.Context) (map[string]any, error) 
 		return nil, err
 	}
 
+	registrationConfig := mapSetting(values, "registration_config")
+	outboundProxyConfig := mapSetting(values, "outbound_proxy_config")
 	out := map[string]any{
 		"account_mode":                  stringSetting(values, "account_mode", "round_robin"),
 		"account_modes":                 []string{"round_robin", "random", "least_used"},
@@ -70,11 +72,11 @@ func (c *Connector) PublicSettings(ctx context.Context) (map[string]any, error) 
 		"model_health_auto_disable":     boolSetting(values, "model_health_auto_disable", true),
 		"probe_models":                  valueOr(values, "probe_models", []string{}),
 		"default_model":                 stringSetting(values, "default_model", ""),
-		"registration_config":           mapSetting(values, "registration_config"),
-		"outbound_proxy_config":         mapSetting(values, "outbound_proxy_config"),
-		"outbound_proxy_pool":           outboundProxyPoolSummary(mapSetting(values, "outbound_proxy_config")),
-		"sub2api_config":                mapSetting(values, "sub2api_config"),
-		"cliproxyapi_config":            mapSetting(values, "cliproxyapi_config"),
+		"registration_config":           publicRegistrationConfig(registrationConfig),
+		"outbound_proxy_config":         publicOutboundProxyConfig(outboundProxyConfig),
+		"outbound_proxy_pool":           outboundProxyPoolSummary(outboundProxyConfig),
+		"sub2api_config":                publicIntegrationConfig("sub2api_config", mapSetting(values, "sub2api_config")),
+		"cliproxyapi_config":            publicIntegrationConfig("cliproxyapi_config", mapSetting(values, "cliproxyapi_config")),
 		"updated_at":                    values["__updated_at"],
 	}
 	// Pool / cooldown / kick policy: always return effective defaults so the
@@ -123,6 +125,88 @@ func mapSetting(values map[string]any, key string) map[string]any {
 		return map[string]any{}
 	}
 	return value
+}
+
+const publicSecretMask = "****"
+
+var registrationPublicSecretKeys = []string{
+	"api_key",
+	"moemail_api_key",
+	"yyds_api_key",
+	"gptmail_api_key",
+	"cfmail_api_key",
+	"yescaptcha_key",
+	"proxy",
+	"proxy_username",
+	"proxy_password",
+}
+
+var outboundProxyPublicSecretKeys = []string{
+	"proxy",
+	"proxy_username",
+	"proxy_password",
+}
+
+func clonePublicConfigMap(raw map[string]any) map[string]any {
+	out := make(map[string]any, len(raw))
+	for key, value := range raw {
+		out[key] = value
+	}
+	return out
+}
+
+func hasPublicSecret(value any) bool {
+	secret := strings.TrimSpace(fmt.Sprint(value))
+	return secret != "" && secret != "<nil>"
+}
+
+func maskPublicConfigSecrets(raw map[string]any, keys []string) map[string]any {
+	out := clonePublicConfigMap(raw)
+	for _, key := range keys {
+		set := hasPublicSecret(out[key])
+		out[key+"_set"] = set
+		if set {
+			out[key] = publicSecretMask
+		} else {
+			out[key] = ""
+		}
+	}
+	return out
+}
+
+func publicRegistrationConfig(raw map[string]any) map[string]any {
+	return maskPublicConfigSecrets(raw, registrationPublicSecretKeys)
+}
+
+func publicOutboundProxyConfig(raw map[string]any) map[string]any {
+	return maskPublicConfigSecrets(raw, outboundProxyPublicSecretKeys)
+}
+
+func isPublicSecretMask(value any) bool {
+	return strings.TrimSpace(fmt.Sprint(value)) == publicSecretMask
+}
+
+func isOutboundProxySecretKey(key string) bool {
+	for _, secretKey := range outboundProxyPublicSecretKeys {
+		if key == secretKey {
+			return true
+		}
+	}
+	return false
+}
+
+func publicIntegrationConfig(key string, raw map[string]any) map[string]any {
+	out := clonePublicConfigMap(raw)
+	switch key {
+	case "sub2api_config":
+		out["has_password"] = hasPublicSecret(out["password"])
+		delete(out, "password")
+		delete(out, "token")
+	case "cliproxyapi_config":
+		out["has_management_key"] = hasPublicSecret(out["management_key"])
+		delete(out, "management_key")
+	}
+	return out
 }
 
 func stringSetting(values map[string]any, key, fallback string) string {
@@ -431,26 +515,36 @@ func (c *Connector) UpdateRuntimeSettings(ctx context.Context, patch map[string]
 		// load existing
 		if raw, err := c.GetSetting(ctx, "outbound_proxy_config"); err == nil {
 			if m, ok := raw.(map[string]any); ok && m != nil {
-				current = m
+				current = clonePublicConfigMap(m)
 			}
 		}
 		if v, ok := patch["outbound_proxy_config"].(map[string]any); ok && v != nil {
 			for k, val := range v {
+				if isOutboundProxySecretKey(k) && isPublicSecretMask(val) {
+					continue
+				}
+				if strings.HasSuffix(k, "_set") && isOutboundProxySecretKey(strings.TrimSuffix(k, "_set")) {
+					continue
+				}
 				current[k] = val
 			}
 		}
 		if v, ok := patch["outbound_proxy"]; ok {
-			current["proxy"] = fmt.Sprint(v)
+			if !isPublicSecretMask(v) {
+				current["proxy"] = fmt.Sprint(v)
+			}
 		}
 		if v, ok := patch["outbound_proxy_enabled"].(bool); ok {
 			current["enabled"] = v
 		}
 		if v, ok := patch["outbound_proxy_username"]; ok {
-			current["proxy_username"] = fmt.Sprint(v)
+			if !isPublicSecretMask(v) {
+				current["proxy_username"] = fmt.Sprint(v)
+			}
 		}
 		if v, ok := patch["outbound_proxy_password"]; ok {
 			s := fmt.Sprint(v)
-			if strings.TrimSpace(s) != "" {
+			if strings.TrimSpace(s) != "" && !isPublicSecretMask(s) {
 				current["proxy_password"] = s
 			}
 		}

@@ -121,52 +121,23 @@ def _is_rate_limited_payload(text: str | None = None, url: str | None = None, st
 
 
 
-def _proxy_kwargs() -> dict:
-    """Return curl_cffi compatible proxy kwargs from env / proxy pool."""
-    try:
-        try:
-            from grok2api.upstream.proxy_pool import (
-                resolve_proxy_for_request,
-                curl_proxies_arg,
-                get_outbound_proxy_source,
-                first_working_proxy,
-            )
-        except Exception:
-            from proxy_pool import resolve_proxy_for_request, curl_proxies_arg  # type: ignore
-            get_outbound_proxy_source = None  # type: ignore
-            first_working_proxy = None  # type: ignore
+def _proxy_kwargs(proxy: str | None = None) -> dict:
+    """Return curl_cffi proxy kwargs, preferring a frozen job endpoint.
 
+    Configured proxy parse/core failures deliberately propagate. Returning an
+    empty mapping after such a failure would make the OAuth flow go direct.
+    """
+    from grok2api.upstream.proxy_pool import (
+        curl_proxies_arg,
+        resolve_proxy_for_request,
+    )
+
+    if proxy is not None:
+        url = str(proxy).strip() or None
+    else:
         url = resolve_proxy_for_request(fallback_env=True)
-        if not url and get_outbound_proxy_source is not None:
-            src = get_outbound_proxy_source() or {}
-            pool = list(src.get("pool") or [])
-            url = pool[0] if pool else None
-        if not url and first_working_proxy is not None:
-            url = first_working_proxy()
-        proxies = curl_proxies_arg(url)
-        if proxies:
-            return {"proxies": proxies}
-    except Exception:
-        pass
-    proxy = (
-        os.getenv("GROK2API_XAI_PROXY")
-        or os.getenv("GROK2API_PROXY")
-        or os.getenv("GROK_CLI_PROXY")
-        or ""
-    ).strip()
-    # Multi-line: take first non-empty line.
-    if "\n" in proxy or "\r" in proxy:
-        proxy = next(
-            (
-                ln.strip()
-                for ln in proxy.replace("\r", "\n").split("\n")
-                if ln.strip() and not ln.strip().startswith("#")
-            ),
-            "",
-        )
-    if proxy:
-        return {"proxies": {"http": proxy, "https": proxy}}
-    return {}
+    proxies = curl_proxies_arg(url)
+    return {"proxies": proxies} if proxies else {}
 
 
 def b64url_decode(seg: str) -> bytes:
@@ -217,7 +188,9 @@ def _poll_interval_sec(raw: Any = None) -> float:
     return max(0.4, min(hinted, 1.5))
 
 
-def request_device_code(session: Any | None = None) -> dict | None:
+def request_device_code(
+    session: Any | None = None, *, proxy: str | None = None
+) -> dict | None:
     """Request OIDC device code. Prefer shared curl_cffi session when given.
 
     Retries on xAI rate limits (HTTP 429 / slow_down) — common when several
@@ -237,7 +210,7 @@ def request_device_code(session: Any | None = None) -> dict | None:
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                     impersonate="chrome",
                     timeout=timeout,
-                    **_proxy_kwargs(),
+                    **_proxy_kwargs(proxy),
                 )
                 code = int(getattr(r, "status_code", 0) or 0)
                 body = (getattr(r, "text", None) or "")[:300]
@@ -296,6 +269,7 @@ def poll_token(
     *,
     session: Any | None = None,
     immediate: bool = True,
+    proxy: str | None = None,
 ) -> dict | None:
     """Exchange an approved device_code for tokens.
 
@@ -326,7 +300,7 @@ def poll_token(
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                     impersonate="chrome",
                     timeout=http_timeout,
-                    **_proxy_kwargs(),
+                    **_proxy_kwargs(proxy),
                 )
                 code = int(getattr(r, "status_code", 0) or 0)
                 if code < 400:
@@ -383,7 +357,9 @@ def poll_token(
     return None
 
 
-def sso_to_token(sso_cookie: str, *, quiet: bool = False) -> dict | None:
+def sso_to_token(
+    sso_cookie: str, *, quiet: bool = False, proxy: str | None = None
+) -> dict | None:
     """SSO cookie → token dict (access/refresh/expires_in).
 
     ``quiet=True`` reduces per-account stdout (faster under high concurrency).
@@ -393,10 +369,16 @@ def sso_to_token(sso_cookie: str, *, quiet: bool = False) -> dict | None:
     produce consecutive conversion failures after SSO was already obtained.
     """
     log = (lambda *a, **k: None) if quiet else print
+    if proxy is None:
+        # Standalone callers do not supply a job endpoint. Resolve exactly
+        # once, then pass the frozen result through every device-flow request.
+        from grok2api.upstream.proxy_pool import resolve_proxy_for_request
+
+        proxy = resolve_proxy_for_request(fallback_env=True) or ""
     s = requests.Session()
     s.cookies.set("sso", sso_cookie, domain=".x.ai")
     timeout = _http_timeout()
-    proxy_kw = _proxy_kwargs()
+    proxy_kw = _proxy_kwargs(proxy)
 
     try:
         r = s.get(
@@ -416,7 +398,7 @@ def sso_to_token(sso_cookie: str, *, quiet: bool = False) -> dict | None:
     retries = _device_flow_retries()
     for attempt in range(1, retries + 1):
         log(f"  🔑 Device Flow... (try {attempt}/{retries})")
-        dc = request_device_code(session=s)
+        dc = request_device_code(session=s, proxy=proxy)
         if not dc:
             if attempt < retries:
                 time.sleep(_device_flow_backoff_sec(attempt))
@@ -497,6 +479,7 @@ def sso_to_token(sso_cookie: str, *, quiet: bool = False) -> dict | None:
             timeout=float(os.getenv("GROK2API_SSO_POLL_TIMEOUT", "45") or 45),
             session=s,
             immediate=True,
+            proxy=proxy,
         )
         if not token:
             if attempt < retries:

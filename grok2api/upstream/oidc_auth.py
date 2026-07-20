@@ -578,16 +578,13 @@ def refresh_access_token(
     else:
         # Prefer outbound proxy pool when configured (single-account refresh path).
         proxy_url = None
-        try:
-            from grok2api.upstream.proxy_pool import pick_proxy_for_account
+        from grok2api.upstream.proxy_pool import pick_proxy_for_account
 
-            aid = (
-                str(entry.get("id") or entry.get("user_id") or entry.get("email") or "")
-                .strip()
-            )
-            proxy_url = pick_proxy_for_account(aid or None)
-        except Exception:
-            proxy_url = None
+        aid = (
+            str(entry.get("id") or entry.get("user_id") or entry.get("email") or "")
+            .strip()
+        )
+        proxy_url = pick_proxy_for_account(aid or None)
         if proxy_url:
             try:
                 c = httpx.Client(timeout=30.0, proxy=proxy_url)
@@ -1394,12 +1391,9 @@ def refresh_all_accounts(
         # Cache one client per thread+proxy so refresh batches reuse TLS.
         proxy_url = None
         if account_id:
-            try:
-                from grok2api.upstream.proxy_pool import pick_proxy_for_account
+            from grok2api.upstream.proxy_pool import pick_proxy_for_account
 
-                proxy_url = pick_proxy_for_account(account_id)
-            except Exception:
-                proxy_url = None
+            proxy_url = pick_proxy_for_account(account_id)
         cache_key = proxy_url or ""
         bucket = getattr(_tls, "clients", None)
         if not isinstance(bucket, dict):

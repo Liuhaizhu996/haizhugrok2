@@ -6,6 +6,7 @@ import random
 import logging
 import asyncio
 from typing import Optional, Union
+from urllib.parse import unquote, urlsplit
 import argparse
 from quart import Quart, request, jsonify
 from camoufox.async_api import AsyncCamoufox
@@ -41,6 +42,22 @@ def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
     except (TypeError, ValueError):
         value = int(default)
     return max(int(minimum), min(int(maximum), value))
+
+
+def _redact_proxy(value: Optional[str]) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        return "direct"
+    try:
+        parsed = urlsplit(raw)
+        host = parsed.hostname or "?"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parsed.port}" if parsed.port else ""
+        auth = "***@" if parsed.username or parsed.password else ""
+        return f"{parsed.scheme}://{auth}{host}{port}"
+    except Exception:
+        return "proxy://***"
 
 
 
@@ -1240,35 +1257,42 @@ class TurnstileAPIServer:
             context_options["extra_http_headers"] = {"sec-ch-ua": str(sec_ch_ua).strip()}
 
         if proxy:
-            if "@" in proxy:
-                scheme_part, auth_part = proxy.split("://", 1)
-                auth, address = auth_part.split("@", 1)
-                username, password = auth.split(":", 1)
-                ip, port = address.split(":", 1)
-                context_options["proxy"] = {
-                    "server": f"{scheme_part}://{ip}:{port}",
-                    "username": username,
-                    "password": password,
-                }
-            else:
-                parts = proxy.split(":")
-                if len(parts) == 5:
-                    proxy_scheme, proxy_ip, proxy_port, proxy_user, proxy_pass = parts
-                    context_options["proxy"] = {
-                        "server": f"{proxy_scheme}://{proxy_ip}:{proxy_port}",
-                        "username": proxy_user,
-                        "password": proxy_pass,
-                    }
-                elif len(parts) == 3:
-                    context_options["proxy"] = {"server": proxy}
-                else:
-                    raise ValueError(f"Invalid proxy format: {proxy}")
+            raw = str(proxy).strip()
+            # Preserve the legacy scheme:host:port:user:pass shorthand.
+            if "://" not in raw and len(raw.split(":")) == 5:
+                scheme, host, port, username, password = raw.split(":", 4)
+                raw = f"{scheme}://{username}:{password}@{host}:{port}"
+            parsed = urlsplit(raw)
+            if parsed.scheme.lower() not in {"http", "https", "socks5", "socks5h"}:
+                raise ValueError("proxy scheme must be http, https, socks5, or socks5h")
+            try:
+                port = parsed.port
+            except ValueError as exc:
+                raise ValueError("proxy port is invalid") from exc
+            if not parsed.hostname or port is None:
+                raise ValueError("proxy must include host and port")
+            host = parsed.hostname
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            options = {"server": f"{parsed.scheme.lower()}://{host}:{port}"}
+            if parsed.username is not None:
+                options["username"] = unquote(parsed.username)
+            if parsed.password is not None:
+                options["password"] = unquote(parsed.password)
+            context_options["proxy"] = options
 
         return context_options
 
-    async def _solve_turnstile(self, task_id: str, url: str, sitekey: str, action: Optional[str] = None, cdata: Optional[str] = None):
+    async def _solve_turnstile(
+        self,
+        task_id: str,
+        url: str,
+        sitekey: str,
+        action: Optional[str] = None,
+        cdata: Optional[str] = None,
+        proxy: Optional[str] = None,
+    ):
         """Solve the Turnstile challenge."""
-        proxy = None
         context = None
         page = None
         start_time = time.time()
@@ -1308,7 +1332,7 @@ class TurnstileAPIServer:
                 if self.debug:
                     logger.warning(f"Browser {index}: Cannot check browser state: {str(e)}")
 
-            if self.proxy_support:
+            if self.proxy_support and not proxy:
                 proxy_file_path = os.path.join(os.getcwd(), "proxies.txt")
 
                 try:
@@ -1318,7 +1342,9 @@ class TurnstileAPIServer:
                     proxy = random.choice(proxies) if proxies else None
 
                     if self.debug and proxy:
-                        logger.debug(f"Browser {index}: Selected proxy: {proxy}")
+                        logger.debug(
+                            f"Browser {index}: Selected proxy: {_redact_proxy(proxy)}"
+                        )
                     elif self.debug and not proxy:
                         logger.debug(f"Browser {index}: No proxies available")
 
@@ -1329,29 +1355,31 @@ class TurnstileAPIServer:
                     logger.error(f"Error reading proxy file: {str(e)}")
                     proxy = None
 
-                if proxy and self.debug:
-                    logger.debug(f"Browser {index}: Creating context with proxy enabled")
-                elif self.debug:
-                    logger.debug(f"Browser {index}: Creating context without proxy")
+            if proxy and self.debug:
+                logger.debug(
+                    f"Browser {index}: Creating context with proxy {_redact_proxy(proxy)}"
+                )
+            elif self.debug:
+                logger.debug(f"Browser {index}: Creating context without proxy")
 
-                context_options = self._build_context_options(browser_config or {}, proxy if self.proxy_support else None)
-                try:
-                    context = await browser.new_context(**context_options)
-                except Exception as ctx_err:
-                    # Fallback for Camoufox protocol mismatches / stricter option sets.
-                    if self.debug:
-                        logger.warning(f"Browser {index}: new_context failed ({ctx_err}); retry minimal options")
-                    context = await browser.new_context(no_viewport=True)
-            else:
+            context_options = self._build_context_options(browser_config or {}, proxy)
+            try:
+                context = await browser.new_context(**context_options)
+            except Exception as ctx_err:
+                if proxy:
+                    # A proxied task must fail closed. Retrying without proxy
+                    # changes the captcha IP and can leak direct traffic.
+                    raise RuntimeError(
+                        "failed to create proxied browser context"
+                    ) from ctx_err
+                # Proxyless path keeps the compatibility fallback for browser
+                # versions that reject optional fingerprint fields.
                 if self.debug:
-                    logger.debug(f"Browser {index}: Creating context without proxy")
-                context_options = self._build_context_options(browser_config or {}, None)
-                try:
-                    context = await browser.new_context(**context_options)
-                except Exception as ctx_err:
-                    if self.debug:
-                        logger.warning(f"Browser {index}: new_context failed ({ctx_err}); retry minimal options")
-                    context = await browser.new_context(no_viewport=True)
+                    logger.warning(
+                        f"Browser {index}: new_context failed ({ctx_err}); "
+                        "retry minimal options"
+                    )
+                context = await browser.new_context(no_viewport=True)
 
             page = await context.new_page()
 
@@ -1376,7 +1404,11 @@ class TurnstileAPIServer:
 
             try:
                 if self.debug:
-                    logger.debug(f"Browser {index}: Starting Turnstile solve for URL: {url} with Sitekey: {sitekey} | Action: {action} | Cdata: {cdata} | Proxy: {proxy}")
+                    logger.debug(
+                        f"Browser {index}: Starting Turnstile solve for URL: {url} "
+                        f"with Sitekey: {sitekey} | Action: {action} | "
+                        f"Cdata: {cdata} | Proxy: {_redact_proxy(proxy)}"
+                    )
                     logger.debug(f"Browser {index}: Setting up optimized page loading with resource blocking")
                     logger.debug(f"Browser {index}: Loading real website directly: {url}")
 
@@ -1536,11 +1568,19 @@ class TurnstileAPIServer:
         sitekey: str,
         action: Optional[str],
         cdata: Optional[str],
+        proxy: Optional[str] = None,
     ) -> None:
         """Run one solve under a hard wall-clock deadline and persist failures."""
         try:
+            solve = (
+                self._solve_turnstile(
+                    task_id, url, sitekey, action, cdata, proxy=proxy
+                )
+                if proxy
+                else self._solve_turnstile(task_id, url, sitekey, action, cdata)
+            )
             await asyncio.wait_for(
-                self._solve_turnstile(task_id, url, sitekey, action, cdata),
+                solve,
                 timeout=self.task_timeout_sec,
             )
         except asyncio.TimeoutError:
@@ -1588,6 +1628,7 @@ class TurnstileAPIServer:
         sitekey: str,
         action: Optional[str] = None,
         cdata: Optional[str] = None,
+        proxy: Optional[str] = None,
     ):
         """创建任务并异步求解，返回 (task_id, error_response)。"""
         if not url or not sitekey:
@@ -1596,6 +1637,20 @@ class TurnstileAPIServer:
                 "errorCode": "ERROR_WRONG_PAGEURL",
                 "errorDescription": "Both 'url' and 'sitekey' are required"
             }
+
+        if proxy:
+            try:
+                # Parse before enqueue so malformed schemes cannot be ignored
+                # by a background browser task.
+                self._build_context_options({}, proxy)
+            except Exception:
+                return None, {
+                    "errorId": 1,
+                    "errorCode": "ERROR_PROXY_FORMAT",
+                    "errorDescription": (
+                        "Proxy must be http(s)/socks5 with an explicit host and port"
+                    ),
+                }
 
         if self._task_lock is None:
             self._task_lock = asyncio.Lock()
@@ -1623,7 +1678,8 @@ class TurnstileAPIServer:
                 "url": url,
                 "sitekey": sitekey,
                 "action": action,
-                "cdata": cdata
+                "cdata": cdata,
+                "proxied": bool(proxy)
             })
 
             try:
@@ -1634,6 +1690,7 @@ class TurnstileAPIServer:
                         sitekey=sitekey,
                         action=action,
                         cdata=cdata,
+                        proxy=proxy,
                     )
                 )
                 self._tasks[task] = (task_id, time.time())
@@ -1754,6 +1811,7 @@ class TurnstileAPIServer:
         sitekey = task.get("websiteKey") or task.get("sitekey") or task.get("siteKey")
         action = task.get("action") or task.get("pageAction")
         cdata = task.get("cdata") or task.get("data")
+        proxy = task.get("proxy")
 
         # CapSolver 风格 metadata
         metadata = task.get("metadata") or {}
@@ -1761,7 +1819,9 @@ class TurnstileAPIServer:
             action = action or metadata.get("action")
             cdata = cdata or metadata.get("cdata")
 
-        task_id, err = await self._enqueue_turnstile(url, sitekey, action, cdata)
+        task_id, err = await self._enqueue_turnstile(
+            url, sitekey, action, cdata, proxy=proxy
+        )
         if err:
             return jsonify(err), 200
         return jsonify({"errorId": 0, "taskId": task_id}), 200

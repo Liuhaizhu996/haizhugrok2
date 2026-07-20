@@ -10,6 +10,12 @@ Accepted line formats:
   - host:port
   - host:port:user:pass
   - scheme://host:port:user:pass  (common residential-provider style)
+  - ss:// / vmess:// / vless:// / trojan:// / hysteria2:// / hy2://
+  - base64 text subscriptions containing the node links above
+
+Advanced node protocols are converted to dedicated loopback HTTP endpoints by
+``proxy_nodes.MihomoBridgeManager``. They are never passed directly to
+httpx/curl, and bridge failures never fall back to a direct connection.
 
 Legacy single-proxy config continues to work unchanged.
 """
@@ -20,7 +26,7 @@ import os
 import random
 import threading
 from typing import Any, Iterable
-from urllib.parse import quote, unquote, urlparse, urlunparse
+from urllib.parse import quote, urlparse, urlunparse
 
 _lock = threading.Lock()
 _rr_index = 0
@@ -73,7 +79,7 @@ def _env_proxy_pass() -> str:
     ).strip()
 
 
-def split_proxy_text(text: str | None) -> list[str]:
+def _legacy_split_proxy_text(text: str | None) -> list[str]:
     """Split multi-proxy text into raw lines (comma / newline / semicolon)."""
     raw = (text or "").strip()
     if not raw:
@@ -117,6 +123,17 @@ def split_proxy_text(text: str | None) -> list[str]:
             seen.add(line)
             out.append(line)
     return out
+
+
+def split_proxy_text(text: str | None) -> list[str]:
+    """Split direct proxies, share links, or a base64 subscription payload.
+
+    Node URIs are newline-delimited so commas in ALPN and semicolons in
+    Shadowsocks plugin options are preserved.
+    """
+    from grok2api.upstream.proxy_nodes import split_import_text
+
+    return split_import_text(text)
 
 
 def _normalize_line_scheme(raw: str) -> str:
@@ -189,14 +206,34 @@ def canonicalize_proxy_line(
         raise ValueError("empty proxy line")
     # Expand host:port:user:pass shorthand first.
     expanded = _hostport_userpass(line) or line
+    # ``normalize_proxy_config`` is also used by legacy callers and interprets
+    # None as "inherit its module-level proxy credentials".  Pool parsing has
+    # already made the fallback-env decision, so always pass explicit strings
+    # here.  Otherwise an unauthenticated new proxy can accidentally receive a
+    # stale/global Proxy-Authorization header.
     cfg = normalize_proxy_config(
         expanded,
-        username=username,
-        password=password,
+        username="" if username is None else str(username),
+        password="" if password is None else str(password),
     )
     if not cfg or not cfg.get("proxy"):
         raise ValueError("invalid proxy")
-    return str(cfg["proxy"])
+    result = str(cfg["proxy"])
+    parsed = urlparse(result)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("proxy port is invalid") from exc
+    if parsed.scheme not in {"http", "https", "socks5", "socks5h"}:
+        raise ValueError("unsupported direct proxy scheme")
+    if not parsed.hostname or port is None:
+        raise ValueError("direct proxy must include host and explicit port")
+    if parsed.path not in {"", "/"} or parsed.params or parsed.query or parsed.fragment:
+        raise ValueError(
+            "direct proxy URL must not include a path, query, or fragment; "
+            "subscription URLs are not supported"
+        )
+    return result
 
 
 def parse_proxy_pool(
@@ -208,9 +245,9 @@ def parse_proxy_pool(
 ) -> list[str]:
     """Parse proxy pool text into a de-duplicated list of full proxy URLs.
 
-    Invalid lines are skipped (not raised) so a large paste still yields the
-    usable subset. Callers that need strict validation should use
-    ``validate_proxy_pool``.
+    Every non-comment entry is strict. A malformed direct proxy/node or an
+    unavailable bridge raises so configured proxy traffic can never degrade
+    into an unintended direct route.
     """
     raw = (text if text is not None else "").strip()
     if not raw and fallback_env:
@@ -225,17 +262,43 @@ def parse_proxy_pool(
         user = _env_proxy_user() or None
     if pwd is None and fallback_env:
         pwd = _env_proxy_pass() or None
-    # Empty string means "explicitly none"; None means "use default/env".
-    user_s = None if user is None else str(user).strip()
-    pass_s = None if pwd is None else str(pwd).strip()
+    # From this point onward there is no implicit environment fallback.
+    user_s = "" if user is None else str(user).strip()
+    pass_s = "" if pwd is None else str(pwd).strip()
 
-    out: list[str] = []
-    seen: set[str] = set()
-    for line in lines:
+    from grok2api.upstream.proxy_nodes import (
+        ProxyNodeError,
+        is_proxy_node_uri,
+        parse_proxy_node,
+        resolve_proxy_nodes,
+    )
+
+    ordered: list[tuple[str, str]] = []
+    nodes: dict[str, Any] = {}
+    for i, line in enumerate(lines, start=1):
+        if is_proxy_node_uri(line):
+            try:
+                node = parse_proxy_node(line)
+            except ProxyNodeError as exc:
+                scheme = line.split("://", 1)[0].lower()
+                raise ProxyNodeError(
+                    f"invalid {scheme} node at entry {i}: {exc}"
+                ) from exc
+            nodes[node.node_id] = node
+            ordered.append(("node", node.node_id))
+            continue
         try:
             url = canonicalize_proxy_line(line, username=user_s, password=pass_s)
-        except Exception:
-            continue
+        except Exception as exc:
+            raise ValueError(f"invalid direct proxy at entry {i}: {exc}") from exc
+        if url:
+            ordered.append(("direct", url))
+
+    endpoints = resolve_proxy_nodes(nodes.values()) if nodes else {}
+    out: list[str] = []
+    seen: set[str] = set()
+    for kind, value in ordered:
+        url = endpoints.get(value, "") if kind == "node" else value
         if url and url not in seen:
             seen.add(url)
             out.append(url)
@@ -259,21 +322,79 @@ def validate_proxy_pool(
         user = _env_proxy_user() or None
     if pwd is None and fallback_env:
         pwd = _env_proxy_pass() or None
-    user_s = None if user is None else str(user).strip()
-    pass_s = None if pwd is None else str(pwd).strip()
+    user_s = "" if user is None else str(user).strip()
+    pass_s = "" if pwd is None else str(pwd).strip()
 
+    from grok2api.upstream.proxy_nodes import (
+        is_proxy_node_uri,
+        parse_proxy_node,
+        proxy_node_core_status,
+        resolve_proxy_nodes,
+    )
+
+    ordered: list[tuple[str, str, int]] = []
+    nodes: dict[str, Any] = {}
+    previews: dict[str, str] = {}
     proxies: list[str] = []
-    errors: list[dict[str, str]] = []
+    errors: list[dict[str, Any]] = []
+    protocols: dict[str, int] = {}
     for i, line in enumerate(lines, start=1):
+        scheme = line.split("://", 1)[0].lower() if "://" in line else "direct"
         try:
-            url = canonicalize_proxy_line(line, username=user_s, password=pass_s)
-            proxies.append(url)
+            if is_proxy_node_uri(line):
+                node = parse_proxy_node(line)
+                nodes[node.node_id] = node
+                previews[node.node_id] = node.masked
+                ordered.append(("node", node.node_id, i))
+                protocols[node.protocol] = protocols.get(node.protocol, 0) + 1
+            else:
+                url = canonicalize_proxy_line(line, username=user_s, password=pass_s)
+                ordered.append(("direct", url, i))
+                direct_scheme = urlparse(url).scheme or "http"
+                protocols[direct_scheme] = protocols.get(direct_scheme, 0) + 1
         except Exception as e:  # noqa: BLE001
-            errors.append({"line": i, "raw": line[:200], "error": str(e)[:200]})
+            errors.append(
+                {
+                    "line": i,
+                    "protocol": scheme,
+                    "input": f"{scheme}://***" if scheme != "direct" else "***",
+                    "error": str(e)[:240],
+                }
+            )
+
+    endpoints: dict[str, str] = {}
+    # Parsing is transactional: one malformed entry must not hot-reload a
+    # partial node set into the shared core during a validation request.
+    if nodes and not errors:
+        try:
+            endpoints = resolve_proxy_nodes(nodes.values())
+        except Exception as exc:  # noqa: BLE001
+            errors.append(
+                {
+                    "line": 0,
+                    "protocol": "node-core",
+                    "input": "local Mihomo bridge",
+                    "error": str(exc)[:500],
+                }
+            )
+
+    preview: list[str] = []
+    seen: set[str] = set()
+    if not (nodes and not endpoints):
+        for kind, value, _line_no in ordered:
+            url = endpoints.get(value, "") if kind == "node" else value
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            proxies.append(url)
+            preview.append(previews.get(value) or _mask_proxy_url(url))
     return {
         "ok": not errors and bool(proxies),
         "count": len(proxies),
         "proxies": proxies,
+        "preview": preview[:8],
+        "protocols": protocols,
+        "node_core": proxy_node_core_status(),
         "errors": errors,
         "empty": not lines,
     }
@@ -338,14 +459,11 @@ def resolve_proxy_for_request(
     )
     if not pool and fallback_env:
         # Prefer admin outbound / auto-discovered peer proxies.
-        try:
-            src = get_outbound_proxy_source() or {}
-            if src.get("enabled", True):
-                pool = list(src.get("pool") or [])
-                if not strategy:
-                    strategy = src.get("proxy_strategy") or strategy
-        except Exception:
-            pool = []
+        src = get_outbound_proxy_source() or {}
+        if src.get("enabled", True):
+            pool = list(src.get("pool") or [])
+            if not strategy:
+                strategy = src.get("proxy_strategy") or strategy
     if not pool:
         return None
     strat = strategy
@@ -382,20 +500,30 @@ def pool_summary(
 
 
 def _mask_proxy_url(url: str) -> str:
+    raw = str(url or "").strip()
+    scheme_hint = ""
+    if "://" in raw:
+        candidate = raw.split("://", 1)[0].lower()
+        if candidate and all(ch.isalnum() or ch in "+-." for ch in candidate):
+            scheme_hint = candidate
+    fallback = f"{scheme_hint}://***" if scheme_hint else "***"
+    if scheme_hint and scheme_hint not in {"http", "https", "socks5", "socks5h"}:
+        return fallback
     try:
-        p = urlparse(url)
-        if not p.hostname:
-            return url[:48]
+        p = urlparse(raw)
+        if not p.scheme or not p.hostname:
+            return fallback
         host = p.hostname
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         port = f":{p.port}" if p.port else ""
-        user = unquote(p.username) if p.username else ""
-        if user:
-            return f"{p.scheme}://{user}:***@{host}{port}"
+        if p.username:
+            return f"{p.scheme}://***:***@{host}{port}"
         return f"{p.scheme}://{host}{port}"
     except Exception:
-        return (url or "")[:48]
+        # This function is used by public API/UI payloads. Never trade a more
+        # helpful preview for disclosing an unparseable credential-bearing URI.
+        return fallback
 
 
 def httpx_proxy_arg(proxy_url: str | None) -> str | None:
@@ -426,29 +554,36 @@ def _auto_proxy_candidates() -> list[str]:
       3) host-gateway common ports (when extra_hosts host.docker.internal is set)
     """
     out: list[str] = []
-    for key in (
-        "GROK2API_AUTO_PROXY",
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "https_proxy",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ):
+    discovery = str(os.getenv("GROK2API_AUTO_PROXY_DISCOVERY") or "").strip().lower()
+    discovery_enabled = discovery in {"1", "true", "yes", "on"}
+    keys = ["GROK2API_AUTO_PROXY"]
+    if discovery_enabled:
+        keys.extend(
+            [
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "https_proxy",
+                "http_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ]
+        )
+    for key in keys:
         v = (os.getenv(key) or "").strip()
         if v:
             out.append(v)
     # Peer containers on shared docker networks.
-    out.extend(
-        [
-            "http://privoxy:8118",
-            "http://warp-proxy:1080",
-            "socks5://warp-proxy:1080",
-            "http://host.docker.internal:40080",
-            "http://host.docker.internal:7890",
-            "http://host.docker.internal:8118",
-        ]
-    )
+    if discovery_enabled:
+        out.extend(
+            [
+                "http://privoxy:8118",
+                "http://warp-proxy:1080",
+                "socks5://warp-proxy:1080",
+                "http://host.docker.internal:40080",
+                "http://host.docker.internal:7890",
+                "http://host.docker.internal:8118",
+            ]
+        )
     # de-dupe preserve order
     seen: set[str] = set()
     uniq: list[str] = []
@@ -468,7 +603,7 @@ def first_working_proxy(candidates: list[str] | None = None, *, timeout: float =
         try:
             url = canonicalize_proxy_line(raw)
         except Exception:
-            url = (raw or "").strip()
+            continue
         if not url:
             continue
         try:
@@ -498,6 +633,7 @@ def get_outbound_proxy_source() -> dict[str, Any]:
     strategy = "round_robin"
     enabled = True
     source = "none"
+    read_errors: list[str] = []
 
     try:
         from grok2api.admin.settings_store import get_outbound_proxy_config
@@ -513,8 +649,8 @@ def get_outbound_proxy_source() -> dict[str, Any]:
             )
             if text:
                 source = "settings"
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001
+        read_errors.append(f"outbound settings: {exc}")
 
     if not text:
         env_text = _env_proxy_text()
@@ -542,16 +678,64 @@ def get_outbound_proxy_source() -> dict[str, Any]:
                     str(reg.get("proxy_strategy") or strategy)
                 )
                 source = "registration"
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            read_errors.append(f"registration settings: {exc}")
+
+    if enabled and not text and read_errors:
+        # A transient settings-store failure must never erase a previously
+        # enforced proxy and silently send xAI traffic direct. Rebuild from the
+        # last raw source (not its ephemeral loopback endpoints) when possible.
+        with _lock:
+            previous = (
+                _copy_outbound_proxy_source(_outbound_proxy_cache_value)
+                if _outbound_proxy_cache_value is not None
+                else None
+            )
+        previous_text = str(
+            (previous or {}).get("text") or (previous or {}).get("proxy") or ""
+        ).strip()
+        if previous_text and (previous or {}).get("pool"):
+            enabled = bool((previous or {}).get("enabled", True))
+            text = previous_text
+            user = str((previous or {}).get("proxy_username") or "").strip()
+            password = str((previous or {}).get("proxy_password") or "").strip()
+            strategy = normalize_proxy_strategy(
+                str((previous or {}).get("proxy_strategy") or strategy)
+            )
+            source = str((previous or {}).get("source") or "cached-settings")
+        else:
+            raise RuntimeError(
+                "proxy settings are temporarily unavailable; refusing direct fallback"
+            )
 
     cache_key = (bool(enabled), source, text, user, password, strategy)
+    cached: dict[str, Any] | None = None
     with _lock:
         if (
             _outbound_proxy_cache_key == cache_key
             and _outbound_proxy_cache_value is not None
         ):
-            return _copy_outbound_proxy_source(_outbound_proxy_cache_value)
+            cached = _copy_outbound_proxy_source(_outbound_proxy_cache_value)
+    if cached is not None:
+        try:
+            from grok2api.upstream.proxy_nodes import (
+                is_managed_proxy_endpoint,
+                proxy_node_core_status,
+            )
+
+            managed = any(
+                is_managed_proxy_endpoint(item) for item in (cached.get("pool") or [])
+            )
+            if not managed or proxy_node_core_status().get("ready"):
+                return cached
+        except Exception:
+            managed = True
+        # The cached loopback endpoints outlived their Mihomo process. Re-parse
+        # the retained share links below so ensure_nodes restarts the core.
+        with _lock:
+            if _outbound_proxy_cache_key == cache_key:
+                _outbound_proxy_cache_key = None
+                _outbound_proxy_cache_value = None
 
     if not enabled:
         out = {
@@ -580,7 +764,7 @@ def get_outbound_proxy_source() -> dict[str, Any]:
             "pool": pool,
             "text": text,
         }
-    if not out.get("pool"):
+    if enabled and not out.get("pool"):
         # Auto-discover reachable local/peer proxies so registration/SSO
         # don't silently go direct when UI pool text is empty.
         auto = first_working_proxy()

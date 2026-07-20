@@ -103,11 +103,13 @@ class FakeBrowser:
         self.connected = connected
         self.fail_context = fail_context
         self.closed = False
+        self.context_calls = 0
 
     def is_connected(self):
         return self.connected
 
     async def new_context(self, **_kwargs):
+        self.context_calls += 1
         if self.fail_context:
             raise RuntimeError("injected new_context failure")
         raise AssertionError("test did not provide a context")
@@ -198,6 +200,45 @@ class SolverRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(server.browser_pool.qsize(), 0)
         self.assertFalse(server._pool_ready)
         self.assertTrue(browser.closed)
+
+    async def test_explicit_proxy_context_failure_never_retries_direct(self):
+        server = self.make_server()
+        browser = FakeBrowser(fail_context=True)
+        item = (1, browser, {})
+        server._owned_browsers = [item]
+        server._pool_ready = True
+        await server.browser_pool.put(item)
+
+        await asyncio.wait_for(
+            server._run_turnstile_task(
+                "proxy-setup-fail",
+                "https://local.invalid",
+                "key",
+                None,
+                None,
+                proxy="http://127.0.0.1:20000",
+            ),
+            timeout=1,
+        )
+
+        result = await db_results.load_result("proxy-setup-fail")
+        self.assertEqual(result["value"], "CAPTCHA_FAIL")
+        self.assertIn("proxied browser context", result["error"])
+        self.assertEqual(browser.context_calls, 1)
+
+    async def test_frozen_proxy_is_forwarded_to_turnstile_worker(self):
+        server = self.make_server()
+        captured = []
+
+        async def capture(_task_id, _url, _sitekey, _action, _cdata, *, proxy=None):
+            captured.append(proxy)
+
+        server._solve_turnstile = capture
+        endpoint = "http://127.0.0.1:20007"
+        await server._run_turnstile_task(
+            "proxy-forward", "https://local.invalid", "key", None, None, endpoint
+        )
+        self.assertEqual(captured, [endpoint])
 
     async def test_empty_pool_rebuild_ignores_callers_inflight_counter(self):
         server = self.make_server()

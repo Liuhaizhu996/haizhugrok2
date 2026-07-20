@@ -811,29 +811,7 @@ on("btn-export-sso", "onclick", () => exportRegistrationSso());
     dismissRegProgressCard();
     toast("已关闭进度卡片（后台注册不受影响）");
   });
-  if ($("btn-test-reg-proxy")) on("btn-test-reg-proxy", "onclick", async () => {
-    try {
-      $("btn-test-reg-proxy").disabled = true;
-      const r = await api("/register-email/test-proxy", { method: "POST", body: JSON.stringify(buildProxyTestBody(readRegConfig())) });
-      showPanel("reg-session-box");
-      setRegEmailText("xAI 代理测试");
-      const poolN = r.proxy_pool && r.proxy_pool.count != null ? Number(r.proxy_pool.count) : 0;
-      let status = r.ok ? "代理可用" : "代理不可用";
-      if (poolN > 1) {
-        if (Array.isArray(r.results)) {
-          status = r.ok
-            ? `代理池 ${r.ok_count || 0}/${r.tested || r.results.length} 可用`
-            : `代理池测试失败 (${r.ok_count || 0}/${r.tested || r.results.length})`;
-        } else {
-          status = r.ok ? `代理可用 (池 ${poolN})` : `代理不可用 (池 ${poolN})`;
-        }
-      }
-      setRegStatusText(status);
-      setLogPanel("reg-log", JSON.stringify(r, null, 2), { forceShow: true });
-      toast(r.ok ? status : (status + (r.error ? ": " + r.error : "")), !!r.ok);
-    } catch (e) { toast(e.message, false); }
-    finally { if ($("btn-test-reg-proxy")) $("btn-test-reg-proxy").disabled = false; }
-  });
+  if ($("btn-test-reg-proxy")) on("btn-test-reg-proxy", "onclick", handleRegProxyValidation);
 
   // Delegated table actions (survive soft-nav swaps)
   if ($("keys-tbody") && !$("keys-tbody")._g2aBound) {
@@ -3344,7 +3322,7 @@ function startRegPolling({ immediate = true, intervalMs = 1000 } = {}) {
   try { clearTimeout(regPollTimer); } catch (_) {}
   // Active registration needs ~1s freshness so waiting_email / captcha lines
   // do not sit stale. Stopping uses a gentler cadence.
-  const ms = Math.max(regStopping ? 1200 : 450, Number(intervalMs) || 600);
+  const ms = Math.max(regStopping ? 1500 : 1000, Number(intervalMs) || 1000);
   regPollTimer = setInterval(() => {
     pollRegSession().catch(() => {});
   }, ms);
@@ -3842,7 +3820,22 @@ function applyRegConfig(cfg) {
 
 function cacheRegConfigLocal(cfg) {
   try {
-    localStorage.setItem(REG_CONFIG_KEY, JSON.stringify(cfg || readRegConfig()));
+    const safe = Object.assign({}, cfg || readRegConfig());
+    // Node share links, proxy auth, captcha keys and mailbox keys are
+    // credentials. The database remains the source of truth; never persist
+    // their plaintext values in browser localStorage.
+    [
+      "api_key",
+      "moemail_api_key",
+      "yyds_api_key",
+      "gptmail_api_key",
+      "cfmail_api_key",
+      "yescaptcha_key",
+      "proxy",
+      "proxy_username",
+      "proxy_password",
+    ].forEach((key) => { delete safe[key]; });
+    localStorage.setItem(REG_CONFIG_KEY, JSON.stringify(safe));
   } catch (_) {}
 }
 
@@ -4041,42 +4034,64 @@ function buildProxyTestBody(config) {
   if (config.proxy_username) body.proxy_username = config.proxy_username;
   if (config.proxy_password) body.proxy_password = config.proxy_password;
   if (config.proxy_strategy) body.proxy_strategy = config.proxy_strategy;
-  // Multi-proxy lists: smoke-test up to 5 entries so pool health is visible.
-  const lines = String(config.proxy || "")
-    .split(/\r?\n|;|,/)
-    .map((s) => s.trim())
-    .filter((s) => s && !s.startsWith("#"));
-  if (lines.length > 1) {
-    body.test_all = true;
-    body.max_test = Math.min(5, lines.length);
-  }
+  // Parsing belongs to the backend: URI query strings can contain commas and
+  // semicolons, and a whole base64 subscription is a single pasted blob.
   return body;
 }
 
-function countProxyLines(text) {
-  return String(text || "")
-    .split(/\r?\n|;/)
-    .map((s) => s.trim())
-    .filter((s) => s && !s.startsWith("#"))
-    .length;
+async function handleRegProxyValidation() {
+  const button = $("btn-test-reg-proxy");
+  try {
+    if (button) button.disabled = true;
+    const r = await api("/register-email/test-proxy", {
+      method: "POST",
+      body: JSON.stringify(buildProxyTestBody(readRegConfig())),
+    });
+    showPanel("reg-session-box");
+    setRegEmailText("代理解析与本地检查");
+    const status = proxyValidationStatus(r);
+    setRegStatusText(status);
+    setLogPanel("reg-log", JSON.stringify(r, null, 2), { forceShow: true });
+    toast(r.ok ? status : (status + (r.error ? ": " + r.error : "")), !!r.ok);
+  } catch (e) {
+    toast(e.message, false);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function proxyValidationStatus(result) {
+  const r = result && typeof result === "object" ? result : {};
+  if (r.empty || r.proxy_enabled === false) return "未配置代理";
+  const count = Number(r.count || 0);
+  const protocols = r.protocols && typeof r.protocols === "object"
+    ? Object.entries(r.protocols).map(([name, n]) => `${name}:${n}`).join(" / ")
+    : "";
+  if (r.ok) {
+    const nodeProtocols = new Set(["ss", "vmess", "vless", "trojan", "hysteria2"]);
+    const hasNode = Object.keys(r.protocols || {}).some((name) => nodeProtocols.has(name));
+    const check = hasNode
+      ? "Mihomo listener 已就绪（未测试节点可达性）"
+      : "格式通过（未测试代理连通性）";
+    return `已解析 ${count} 个代理${protocols ? `（${protocols}）` : ""}；${check}；未向 x.ai/Turnstile 发送请求`;
+  }
+  const first = Array.isArray(r.errors) && r.errors.length ? r.errors[0] : null;
+  return `代理导入失败${first && first.error ? `：${first.error}` : ""}`;
 }
 
 function updateRegProxyHint(cfg) {
   const el = $("reg-proxy-hint");
   if (!el) return;
   const text = $("reg-proxy") ? $("reg-proxy").value : (cfg && cfg.proxy) || "";
-  const n = countProxyLines(text);
   const strat = $("reg-proxy-strategy")
     ? $("reg-proxy-strategy").value
     : (cfg && cfg.proxy_strategy) || "round_robin";
   const stratLabel =
     strat === "random" ? "随机" : strat === "sticky" ? "固定首个" : "轮询";
-  if (n <= 0) {
+  if (!String(text || "").trim()) {
     el.textContent = "未配置代理（直连）。可粘贴多行代理池；批量注册时按策略轮换。";
-  } else if (n === 1) {
-    el.textContent = `已配置 1 个代理（策略：${stratLabel}）。支持多行池。`;
   } else {
-    el.textContent = `代理池 ${n} 个 · 策略：${stratLabel}。批量注册时每个任务取一个代理。`;
+    el.textContent = `已输入代理配置 · 策略：${stratLabel}。点击“解析并检查”获取实际节点数；批量注册时每个任务固定一个出口。`;
   }
 }
 const REG_TERMINAL_OK = new Set(["success", "completed", "imported"]);
@@ -4735,9 +4750,12 @@ async function pollRegSession() {
   // is enough for timely log updates in the common path.
   let batch = null;
   let batchMissing = false;
+  let batchUnavailable = false;
   if (regBatchId) {
     try {
-      batch = await api("/accounts/register-email/batches/" + encodeURIComponent(regBatchId));
+      batch = await api("/accounts/register-email/batches/" + encodeURIComponent(regBatchId), {
+        timeoutMs: 8000,
+      });
       if (batch && Array.isArray(batch.session_ids)) {
         for (const id of batch.session_ids) {
           if (id && !regSessionIds.includes(id)) regSessionIds.push(id);
@@ -4745,7 +4763,15 @@ async function pollRegSession() {
       }
     } catch (e) {
       batchMissing = isNotFoundError(e);
+      batchUnavailable = !batchMissing;
     }
+  }
+
+  // A transient batch timeout is a backpressure signal. Never fan it out into
+  // hundreds of per-session requests; retry the one batch request next tick.
+  if (regBatchId && !batch) {
+    if (batchMissing) markTrackedRegistrationMissing("batch not found while polling");
+    if (batchUnavailable || batchMissing) return;
   }
 
   const ids = regSessionIds.length ? regSessionIds : (regSessionId ? [regSessionId] : []);
@@ -4760,16 +4786,22 @@ async function pollRegSession() {
     let sessions = [];
     let sessionHits = 0;
     let sessionMisses = 0;
-    if (batch && Array.isArray(batch.sessions) && batch.sessions.length) {
+    if (batch && Array.isArray(batch.sessions)) {
       sessions = batch.sessions.slice();
       sessionHits = sessions.length;
     } else {
-      // Parallel fetches: serial awaits on N sessions made each tick multi-second
-      // and caused the log panel to lag far behind real progress.
+      // Legacy/single-session fallback only. Keep a hard request window so
+      // stale browser state cannot create an unbounded Promise.all storm.
+      const pointIds = ids.slice(-12);
       const results = await Promise.all(
-        ids.map(async (id) => {
+        pointIds.map(async (id) => {
           try {
-            return { ok: true, data: await api("/accounts/register-email/sessions/" + encodeURIComponent(id)) };
+            return {
+              ok: true,
+              data: await api("/accounts/register-email/sessions/" + encodeURIComponent(id), {
+                timeoutMs: 8000,
+              }),
+            };
           } catch (e) {
             return { ok: false, missing: isNotFoundError(e) };
           }
@@ -4794,15 +4826,28 @@ async function pollRegSession() {
     // Prefer batch payload; only sweep /sessions when batch is incomplete by a
     // meaningful margin (avoids multi-second list lag every tick).
     const needListSweep = (() => {
+      // A tracked batch is fully represented by counters plus its bounded row
+      // window. Never defeat that bound with a full Redis-backed list sweep.
+      if (regBatchId) return false;
       if (!batch) return true;
-      if (!Array.isArray(batch.sessions) || !batch.sessions.length) return true;
-      const want = Array.isArray(batch.session_ids) ? batch.session_ids.length : 0;
+      const rows = Array.isArray(batch.sessions) ? batch.sessions : [];
+      const want = Number(
+        batch.session_count ||
+          (Array.isArray(batch.session_ids) ? batch.session_ids.length : 0) ||
+          0
+      );
+      // A bounded batch response is intentional, not evidence that progress is
+      // missing. Batch counters plus the latest rows are sufficient.
+      if (batch.sessions_truncated === true || (rows.length >= 120 && want > rows.length)) {
+        return false;
+      }
+      if (!rows.length) return want > 0;
       if (want <= 0) return false;
       // tolerate small lag between spawn and embed; sweep only when far behind
-      return batch.sessions.length + 2 < want;
+      return rows.length + 2 < want;
     })();
     if (needListSweep) try {
-      const all = await api("/accounts/register-email/sessions");
+      const all = await api("/accounts/register-email/sessions", { timeoutMs: 8000 });
       if (all && Array.isArray(all.sessions)) {
         const trackedIds = new Set(
           (regSessionIds && regSessionIds.length
@@ -7308,35 +7353,7 @@ if ($("btn-start-reg")) {
   }
 }
 if ($("btn-test-reg-proxy") && !$("btn-test-reg-proxy").onclick) {
-  on("btn-test-reg-proxy", "onclick", async () => {
-    try {
-      if ($("btn-test-reg-proxy")) $("btn-test-reg-proxy").disabled = true;
-      const r = await api("/register-email/test-proxy", {
-        method: "POST",
-        body: JSON.stringify(buildProxyTestBody(readRegConfig())),
-      });
-      showPanel("reg-session-box");
-      setRegEmailText("xAI 代理测试");
-      const poolN = r.proxy_pool && r.proxy_pool.count != null ? Number(r.proxy_pool.count) : 0;
-      let status = r.ok ? "代理可用" : "代理不可用";
-      if (poolN > 1) {
-        if (Array.isArray(r.results)) {
-          status = r.ok
-            ? `代理池 ${r.ok_count || 0}/${r.tested || r.results.length} 可用`
-            : `代理池测试失败 (${r.ok_count || 0}/${r.tested || r.results.length})`;
-        } else {
-          status = r.ok ? `代理可用 (池 ${poolN})` : `代理不可用 (池 ${poolN})`;
-        }
-      }
-      setRegStatusText(status);
-      setLogPanel("reg-log", JSON.stringify(r, null, 2), { forceShow: true });
-      toast(r.ok ? status : (status + (r.error ? ": " + r.error : "")), !!r.ok);
-    } catch (e) {
-      toast(e.message, false);
-    } finally {
-      if ($("btn-test-reg-proxy")) $("btn-test-reg-proxy").disabled = false;
-    }
-  });
+  on("btn-test-reg-proxy", "onclick", handleRegProxyValidation);
 }
 if ($("btn-save-reg") && !$("btn-save-reg").onclick) {
   on("btn-save-reg", "onclick", () => { saveRegConfig().catch(() => {}); });

@@ -811,29 +811,7 @@ on("btn-export-sso", "onclick", () => exportRegistrationSso());
     dismissRegProgressCard();
     toast("已关闭进度卡片（后台注册不受影响）");
   });
-  if ($("btn-test-reg-proxy")) on("btn-test-reg-proxy", "onclick", async () => {
-    try {
-      $("btn-test-reg-proxy").disabled = true;
-      const r = await api("/register-email/test-proxy", { method: "POST", body: JSON.stringify(buildProxyTestBody(readRegConfig())) });
-      showPanel("reg-session-box");
-      setRegEmailText("xAI 代理测试");
-      const poolN = r.proxy_pool && r.proxy_pool.count != null ? Number(r.proxy_pool.count) : 0;
-      let status = r.ok ? "代理可用" : "代理不可用";
-      if (poolN > 1) {
-        if (Array.isArray(r.results)) {
-          status = r.ok
-            ? `代理池 ${r.ok_count || 0}/${r.tested || r.results.length} 可用`
-            : `代理池测试失败 (${r.ok_count || 0}/${r.tested || r.results.length})`;
-        } else {
-          status = r.ok ? `代理可用 (池 ${poolN})` : `代理不可用 (池 ${poolN})`;
-        }
-      }
-      setRegStatusText(status);
-      setLogPanel("reg-log", JSON.stringify(r, null, 2), { forceShow: true });
-      toast(r.ok ? status : (status + (r.error ? ": " + r.error : "")), !!r.ok);
-    } catch (e) { toast(e.message, false); }
-    finally { if ($("btn-test-reg-proxy")) $("btn-test-reg-proxy").disabled = false; }
-  });
+  if ($("btn-test-reg-proxy")) on("btn-test-reg-proxy", "onclick", handleRegProxyValidation);
 
   // Delegated table actions (survive soft-nav swaps)
   if ($("keys-tbody") && !$("keys-tbody")._g2aBound) {
@@ -3842,7 +3820,22 @@ function applyRegConfig(cfg) {
 
 function cacheRegConfigLocal(cfg) {
   try {
-    localStorage.setItem(REG_CONFIG_KEY, JSON.stringify(cfg || readRegConfig()));
+    const safe = Object.assign({}, cfg || readRegConfig());
+    // Node share links, proxy auth, captcha keys and mailbox keys are
+    // credentials. The database remains the source of truth; never persist
+    // their plaintext values in browser localStorage.
+    [
+      "api_key",
+      "moemail_api_key",
+      "yyds_api_key",
+      "gptmail_api_key",
+      "cfmail_api_key",
+      "yescaptcha_key",
+      "proxy",
+      "proxy_username",
+      "proxy_password",
+    ].forEach((key) => { delete safe[key]; });
+    localStorage.setItem(REG_CONFIG_KEY, JSON.stringify(safe));
   } catch (_) {}
 }
 
@@ -4041,42 +4034,64 @@ function buildProxyTestBody(config) {
   if (config.proxy_username) body.proxy_username = config.proxy_username;
   if (config.proxy_password) body.proxy_password = config.proxy_password;
   if (config.proxy_strategy) body.proxy_strategy = config.proxy_strategy;
-  // Multi-proxy lists: smoke-test up to 5 entries so pool health is visible.
-  const lines = String(config.proxy || "")
-    .split(/\r?\n|;|,/)
-    .map((s) => s.trim())
-    .filter((s) => s && !s.startsWith("#"));
-  if (lines.length > 1) {
-    body.test_all = true;
-    body.max_test = Math.min(5, lines.length);
-  }
+  // Parsing belongs to the backend: URI query strings can contain commas and
+  // semicolons, and a whole base64 subscription is a single pasted blob.
   return body;
 }
 
-function countProxyLines(text) {
-  return String(text || "")
-    .split(/\r?\n|;/)
-    .map((s) => s.trim())
-    .filter((s) => s && !s.startsWith("#"))
-    .length;
+async function handleRegProxyValidation() {
+  const button = $("btn-test-reg-proxy");
+  try {
+    if (button) button.disabled = true;
+    const r = await api("/register-email/test-proxy", {
+      method: "POST",
+      body: JSON.stringify(buildProxyTestBody(readRegConfig())),
+    });
+    showPanel("reg-session-box");
+    setRegEmailText("代理解析与本地检查");
+    const status = proxyValidationStatus(r);
+    setRegStatusText(status);
+    setLogPanel("reg-log", JSON.stringify(r, null, 2), { forceShow: true });
+    toast(r.ok ? status : (status + (r.error ? ": " + r.error : "")), !!r.ok);
+  } catch (e) {
+    toast(e.message, false);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function proxyValidationStatus(result) {
+  const r = result && typeof result === "object" ? result : {};
+  if (r.empty || r.proxy_enabled === false) return "未配置代理";
+  const count = Number(r.count || 0);
+  const protocols = r.protocols && typeof r.protocols === "object"
+    ? Object.entries(r.protocols).map(([name, n]) => `${name}:${n}`).join(" / ")
+    : "";
+  if (r.ok) {
+    const nodeProtocols = new Set(["ss", "vmess", "vless", "trojan", "hysteria2"]);
+    const hasNode = Object.keys(r.protocols || {}).some((name) => nodeProtocols.has(name));
+    const check = hasNode
+      ? "Mihomo listener 已就绪（未测试节点可达性）"
+      : "格式通过（未测试代理连通性）";
+    return `已解析 ${count} 个代理${protocols ? `（${protocols}）` : ""}；${check}；未向 x.ai/Turnstile 发送请求`;
+  }
+  const first = Array.isArray(r.errors) && r.errors.length ? r.errors[0] : null;
+  return `代理导入失败${first && first.error ? `：${first.error}` : ""}`;
 }
 
 function updateRegProxyHint(cfg) {
   const el = $("reg-proxy-hint");
   if (!el) return;
   const text = $("reg-proxy") ? $("reg-proxy").value : (cfg && cfg.proxy) || "";
-  const n = countProxyLines(text);
   const strat = $("reg-proxy-strategy")
     ? $("reg-proxy-strategy").value
     : (cfg && cfg.proxy_strategy) || "round_robin";
   const stratLabel =
     strat === "random" ? "随机" : strat === "sticky" ? "固定首个" : "轮询";
-  if (n <= 0) {
+  if (!String(text || "").trim()) {
     el.textContent = "未配置代理（直连）。可粘贴多行代理池；批量注册时按策略轮换。";
-  } else if (n === 1) {
-    el.textContent = `已配置 1 个代理（策略：${stratLabel}）。支持多行池。`;
   } else {
-    el.textContent = `代理池 ${n} 个 · 策略：${stratLabel}。批量注册时每个任务取一个代理。`;
+    el.textContent = `已输入代理配置 · 策略：${stratLabel}。点击“解析并检查”获取实际节点数；批量注册时每个任务固定一个出口。`;
   }
 }
 const REG_TERMINAL_OK = new Set(["success", "completed", "imported"]);
@@ -7338,35 +7353,7 @@ if ($("btn-start-reg")) {
   }
 }
 if ($("btn-test-reg-proxy") && !$("btn-test-reg-proxy").onclick) {
-  on("btn-test-reg-proxy", "onclick", async () => {
-    try {
-      if ($("btn-test-reg-proxy")) $("btn-test-reg-proxy").disabled = true;
-      const r = await api("/register-email/test-proxy", {
-        method: "POST",
-        body: JSON.stringify(buildProxyTestBody(readRegConfig())),
-      });
-      showPanel("reg-session-box");
-      setRegEmailText("xAI 代理测试");
-      const poolN = r.proxy_pool && r.proxy_pool.count != null ? Number(r.proxy_pool.count) : 0;
-      let status = r.ok ? "代理可用" : "代理不可用";
-      if (poolN > 1) {
-        if (Array.isArray(r.results)) {
-          status = r.ok
-            ? `代理池 ${r.ok_count || 0}/${r.tested || r.results.length} 可用`
-            : `代理池测试失败 (${r.ok_count || 0}/${r.tested || r.results.length})`;
-        } else {
-          status = r.ok ? `代理可用 (池 ${poolN})` : `代理不可用 (池 ${poolN})`;
-        }
-      }
-      setRegStatusText(status);
-      setLogPanel("reg-log", JSON.stringify(r, null, 2), { forceShow: true });
-      toast(r.ok ? status : (status + (r.error ? ": " + r.error : "")), !!r.ok);
-    } catch (e) {
-      toast(e.message, false);
-    } finally {
-      if ($("btn-test-reg-proxy")) $("btn-test-reg-proxy").disabled = false;
-    }
-  });
+  on("btn-test-reg-proxy", "onclick", handleRegProxyValidation);
 }
 if ($("btn-save-reg") && !$("btn-save-reg").onclick) {
   on("btn-save-reg", "onclick", () => { saveRegConfig().catch(() => {}); });

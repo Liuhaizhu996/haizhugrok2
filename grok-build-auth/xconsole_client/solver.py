@@ -73,6 +73,7 @@ class YesCaptchaSolver:
         debug: bool = False,
         on_progress: Optional[Callable[[str], None]] = None,
         auto_fallback_endpoint: bool = True,
+        proxy: str | None = None,
     ):
         """Initialize the solver.
 
@@ -84,6 +85,7 @@ class YesCaptchaSolver:
             debug: Print debug output
             on_progress: optional callback for status strings (UI updates)
             auto_fallback_endpoint: try cn/international peer on network errors
+            proxy: frozen per-job HTTP/SOCKS endpoint for the local solver
         """
         self._api_key = (api_key or "").strip()
         self._endpoint = resolve_yescaptcha_endpoint(endpoint)
@@ -92,6 +94,7 @@ class YesCaptchaSolver:
         self._debug = debug
         self._on_progress = on_progress
         self._auto_fallback_endpoint = auto_fallback_endpoint
+        self._proxy = (proxy or "").strip()
 
     def _progress(self, msg: str) -> None:
         if self._debug:
@@ -270,6 +273,10 @@ class YesCaptchaSolver:
                 "websiteURL": website_url,
                 "websiteKey": website_key,
             }
+            # A container-local bridge is only reachable by the inline solver.
+            # Remote captcha services stay Proxyless for backwards compatibility.
+            if local and self._proxy:
+                task["proxy"] = self._proxy
             try:
                 self._progress(
                     f"solve_turnstile try {idx + 1}/{len(task_types)} "

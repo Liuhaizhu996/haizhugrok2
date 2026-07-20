@@ -291,7 +291,7 @@
     </div>
     <div class="g2a-actions">
       <button class="g2a-btn g2a-btn-default" id="btn-save-reg">保存配置</button>
-      <button class="g2a-btn g2a-btn-default" id="btn-test-reg-proxy">测试代理</button>
+      <button class="g2a-btn g2a-btn-default" id="btn-test-reg-proxy">解析并检查</button>
       <button class="g2a-btn g2a-btn-primary" id="btn-start-reg">开始注册</button>
       <button class="g2a-btn g2a-btn-danger" id="btn-stop-reg" title="停止当前/全部进行中的注册会话">停止注册</button>
       <button class="g2a-btn g2a-btn-default" id="btn-refresh-reg">刷新进度</button>
@@ -347,9 +347,10 @@
       </select>
     </div>
     <div class="g2a-field g2a-field-span2">
-      <label for="reg-proxy" title="支持代理池：每行一个；也可用逗号/分号分隔。格式：http://host:port 或 host:port:user:pass 或 socks5://...">代理池</label>
-      <textarea id="reg-proxy" rows="3" placeholder="可选，每行一个代理&#10;http://host:port&#10;host:port:user:pass&#10;socks5://user:pass@host:port" spellcheck="false"></textarea>
+      <label for="reg-proxy" title="一行一个代理或节点；支持 http/https/socks5/socks5h，以及 ss/vmess/vless/trojan/hysteria2/hy2 节点 URI；也可粘贴一整包 base64 节点列表">代理池 / 节点</label>
+      <textarea id="reg-proxy" rows="5" placeholder="可选，一行一个代理或节点&#10;http://user:pass@host:port&#10;socks5h://user:pass@host:port&#10;vmess://...&#10;vless://..." spellcheck="false"></textarea>
       <p class="g2a-muted" style="margin:4px 0 0" id="reg-proxy-hint">支持多行代理池；批量注册时按策略轮换。共享账号可填下方用户名/密码。</p>
+      <p class="g2a-muted" style="margin:4px 0 0;line-height:1.55">直连格式必须带端口：<code>http(s)://host:port</code>、<code>socks5(h)://host:port</code>；节点格式：<code>ss://</code>、<code>vmess://</code>、<code>vless://</code>、<code>trojan://</code>、<code>hysteria2://</code>、<code>hy2://</code>，也支持粘贴一整包 base64 节点列表。节点协议依赖镜像内 Mihomo；不支持订阅 URL 或 Clash YAML。节点 URI 自带凭据，请勿泄露；共享用户名/密码只用于直连代理。节点 URI 必须选择本地过盾，YesCaptcha + 节点会在启动前拒绝。</p>
     </div>
     <div class="g2a-field"><label>代理用户名</label><input id="reg-proxy-username" placeholder="可选，共享认证" /></div>
     <div class="g2a-field"><label>代理密码</label><input id="reg-proxy-password" type="password" placeholder="可选，共享认证" /></div>
@@ -488,6 +489,6 @@
   <script src="/static/dist/api.c9343f04b6.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
   <script src="/static/dist/state.da9974e23b.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
   <script src="/static/dist/auth.fa7b1e0e4d.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
-  <script src="/static/dist/core.50557aaaad.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
+  <script src="/static/dist/core.d479db0825.js" onerror="window.__g2aScriptFailed&&__g2aScriptFailed(this)"></script>
 </body>
 </html>

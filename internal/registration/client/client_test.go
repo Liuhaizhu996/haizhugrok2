@@ -27,6 +27,31 @@ func TestStartUsesVersionedInternalContract(t *testing.T) {
 	}
 }
 
+func TestValidateProxiesUsesSidecarContract(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/registration/v1/proxies/validate" {
+			t.Fatalf("method=%s path=%s", r.Method, r.URL.Path)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body["proxy"] != "vmess://masked-fixture" {
+			t.Fatalf("body=%#v", body)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "count": 1})
+	}))
+	defer server.Close()
+
+	client := &Client{BaseURL: server.URL, HTTP: server.Client()}
+	result, err := client.ValidateProxies(
+		context.Background(), map[string]any{"proxy": "vmess://masked-fixture"},
+	)
+	if err != nil || result["count"] != float64(1) {
+		t.Fatalf("result=%#v err=%v", result, err)
+	}
+}
+
 func TestSSOImportUsesAbsoluteSSOPath(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/internal/sso/v1/import" {

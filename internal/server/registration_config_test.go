@@ -27,6 +27,14 @@ func TestIsMaskedSecret(t *testing.T) {
 	}
 }
 
+func TestRegistrationProxyCredentialsArePubliclyMasked(t *testing.T) {
+	for _, key := range []string{"proxy", "proxy_username", "proxy_password"} {
+		if _, ok := registrationSecretKeys[key]; !ok {
+			t.Fatalf("registration secret key missing: %s", key)
+		}
+	}
+}
+
 func TestSplitProxyLines(t *testing.T) {
 	lines := splitProxyLines("http://a:1\n#c\nhttp://b:2;http://c:3")
 	if len(lines) != 3 {

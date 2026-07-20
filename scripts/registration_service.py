@@ -100,6 +100,16 @@ def health() -> dict[str, Any]:
                 out["registration_available"] = avail
         except Exception as exc:  # noqa: BLE001
             out["registration_available_error"] = str(exc)[:300]
+        try:
+            from grok2api.upstream.proxy_nodes import proxy_node_core_status
+
+            out["proxy_node_core"] = proxy_node_core_status()
+        except Exception as exc:  # noqa: BLE001
+            out["proxy_node_core"] = {
+                "enabled": False,
+                "ready": False,
+                "last_error": str(exc)[:300],
+            }
     return out
 
 
@@ -140,6 +150,66 @@ def availability(request: Request) -> dict[str, Any]:
     _require_auth(request)
     adapter = _adapter()
     return adapter.registration_available()
+
+
+@app.post(f"{API_PREFIX}/proxies/validate")
+async def validate_proxies(request: Request) -> dict[str, Any]:
+    """Parse a proxy paste and make node listeners ready without external load.
+
+    This checks local syntax and Mihomo configuration/readiness only. It does
+    not send requests to x.ai, Cloudflare, or every imported proxy server.
+    """
+    _require_auth(request)
+    try:
+        body = await request.json()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"invalid JSON: {exc}") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body must be object")
+
+    from grok2api.upstream.proxy_pool import validate_proxy_pool
+
+    result = await run_in_threadpool(
+        validate_proxy_pool,
+        str(body.get("proxy") or ""),
+        username=(str(body.get("proxy_username") or "") or None),
+        password=(str(body.get("proxy_password") or "") or None),
+        fallback_env=False,
+    )
+    public = dict(result or {})
+    # Full URLs may contain direct-proxy credentials. Only masked previews and
+    # protocol counts cross the internal API boundary.
+    public.pop("proxies", None)
+    if public.get("empty"):
+        public.update(
+            {
+                "ok": True,
+                "proxy_enabled": False,
+                "message": "no proxy configured; registration will use the configured fallback/direct route",
+            }
+        )
+    else:
+        public["proxy_enabled"] = bool(public.get("count"))
+        protocols = public.get("protocols") or {}
+        node_count = sum(
+            int(protocols.get(name) or 0)
+            for name in ("ss", "vmess", "vless", "trojan", "hysteria2")
+        )
+        if public.get("ok"):
+            detail = (
+                "node listeners are ready"
+                if node_count
+                else "direct proxy syntax is accepted"
+            )
+            public["message"] = (
+                f"parsed {int(public.get('count') or 0)} entries; {detail} "
+                "(no external traffic was sent)"
+            )
+        else:
+            public["message"] = (
+                "proxy import rejected; fix the reported parser/core errors"
+            )
+    return _jsonable(public)
 
 
 @app.post(f"{API_PREFIX}/jobs")

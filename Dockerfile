@@ -11,6 +11,8 @@ RUN go build -o /out/grok2api ./cmd/grok2api \
 
 FROM python:3.12-slim-bookworm
 
+ARG TARGETARCH
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -67,6 +69,7 @@ RUN apt-get update \
         curl \
         fonts-liberation \
         fonts-noto-color-emoji \
+        gzip \
         libasound2 \
         libatk-bridge2.0-0 \
         libatk1.0-0 \
@@ -96,6 +99,41 @@ RUN apt-get update \
     && echo Asia/Shanghai > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
 
+# Advanced node-protocol runtime. Keep the release asset and checksum pinned:
+# an unknown BuildKit TARGETARCH must fail instead of producing a partial image.
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+        amd64) \
+            mihomo_asset="mihomo-linux-amd64-compatible-v1.19.29.gz"; \
+            mihomo_sha256="5612e698e96c8b8ad15abc4c0a4f098eba9234354b4f248cb97f2528e215b094" \
+            ;; \
+        arm64) \
+            mihomo_asset="mihomo-linux-arm64-v1.19.29.gz"; \
+            mihomo_sha256="9a868b5e4e0ad91d9d71e1b41b0cfce78aaba44360c30df74a723f8e3926a86c" \
+            ;; \
+        *) \
+            echo "unsupported TARGETARCH for Mihomo: ${TARGETARCH:-<empty>}" >&2; \
+            exit 1 \
+            ;; \
+    esac; \
+    mihomo_url="https://github.com/MetaCubeX/mihomo/releases/download/v1.19.29/${mihomo_asset}"; \
+    curl --fail --location --show-error --silent \
+        --proto '=https' --proto-redir '=https' \
+        --retry 3 --retry-all-errors --retry-delay 2 \
+        --connect-timeout 20 --max-time 300 \
+        --output /tmp/mihomo.gz "${mihomo_url}"; \
+    echo "${mihomo_sha256}  /tmp/mihomo.gz" | sha256sum --check --strict -; \
+    gzip --decompress --stdout /tmp/mihomo.gz > /tmp/mihomo; \
+    install -D -m 0755 /tmp/mihomo /app/bin/mihomo; \
+    curl --fail --location --show-error --silent \
+        --proto '=https' --proto-redir '=https' \
+        --connect-timeout 20 --max-time 60 \
+        --output /tmp/mihomo-LICENSE \
+        "https://raw.githubusercontent.com/MetaCubeX/mihomo/v1.19.29/LICENSE"; \
+    install -D -m 0644 /tmp/mihomo-LICENSE /usr/share/licenses/mihomo/LICENSE; \
+    /app/bin/mihomo -v; \
+    rm -f /tmp/mihomo /tmp/mihomo.gz /tmp/mihomo-LICENSE
+
 COPY requirements.txt /app/requirements.txt
 COPY requirements-store.txt /app/requirements-store.txt
 COPY turnstile-solver/requirements.txt /app/turnstile-solver-requirements.txt
@@ -111,7 +149,7 @@ RUN python -m camoufox fetch \
 COPY . /app
 COPY --from=go-builder /out/grok2api /app/bin/grok2api
 COPY --from=go-builder /out/grok2api-migrate /app/bin/grok2api-migrate
-RUN chmod +x /app/entrypoint.sh /app/bin/grok2api /app/bin/grok2api-migrate \
+RUN chmod +x /app/entrypoint.sh /app/bin/grok2api /app/bin/grok2api-migrate /app/bin/mihomo \
     && mkdir -p /app/turnstile-solver/logs /app/turnstile-solver/keys \
     && test -f /app/grok-build-auth/xconsole_client/client.py \
     && test -f /app/grok2api/upstream/grok_build_adapter.py \
@@ -121,6 +159,7 @@ RUN chmod +x /app/entrypoint.sh /app/bin/grok2api /app/bin/grok2api-migrate \
     && test -f /app/scripts/sso_to_auth_json.py \
     && test -x /app/bin/grok2api \
     && test -x /app/bin/grok2api-migrate \
+    && test -x /app/bin/mihomo \
     && python -c "from grok2api.upstream import grok_build_adapter; from grok2api.admin import sso_import; import scripts.registration_service as regsvc; print('build-check', grok_build_adapter.ADAPTER_BUILD, 'sso-import-ok', 'reg-sidecar-ok')"
 
 EXPOSE 3000 5072

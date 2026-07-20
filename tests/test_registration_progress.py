@@ -4,6 +4,7 @@ import ast
 import inspect
 import os
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -12,6 +13,395 @@ from grok2api.upstream import grok_build_adapter as adapter
 
 
 class RegistrationProgressTests(unittest.TestCase):
+    def test_public_batch_config_strips_all_credentials(self):
+        secrets = {
+            "yescaptcha_key": "yes-secret",
+            "moemail_api_key": "moe-secret",
+            "api_key": "generic-secret",
+            "yyds_api_key": "yyds-secret",
+            "gptmail_api_key": "gpt-secret",
+            "cfmail_api_key": "cf-secret",
+            "proxy_username": "proxy-user",
+            "proxy_password": "proxy-pass",
+        }
+        public = adapter._public_reg_config(
+            {
+                **secrets,
+                "proxy": "http://uri-user:uri-pass@proxy.example:8080",
+                "concurrency": 3,
+            }
+        )
+
+        for key, value in secrets.items():
+            self.assertNotIn(key, public)
+            self.assertNotIn(value, repr(public))
+        self.assertEqual(public["proxy"], "")
+        self.assertTrue(public["proxy_set"])
+        self.assertEqual(public["proxy_count"], 1)
+        self.assertNotIn("uri-user", repr(public))
+        self.assertNotIn("uri-pass", repr(public))
+        self.assertEqual(public["concurrency"], 3)
+
+    def test_managed_proxy_session_lease_is_released_exactly_once(self):
+        endpoint = "http://127.0.0.1:23456"
+        receiver = object()
+        with mock.patch(
+            "grok2api.upstream.proxy_nodes.is_managed_proxy_endpoint",
+            return_value=True,
+        ), mock.patch(
+            "grok2api.upstream.proxy_nodes.retain_managed_proxy_endpoint",
+            return_value=True,
+        ) as retain, mock.patch(
+            "grok2api.upstream.proxy_nodes.release_managed_proxy_endpoint",
+            return_value=True,
+        ) as release, mock.patch.object(
+            adapter,
+            "_make_email_receiver",
+            return_value=("lease@example.invalid", receiver),
+        ), mock.patch.object(adapter, "_reg_redis", return_value=False):
+            prepared = adapter._prepare_registration_session(
+                captcha_provider="local",
+                captcha_endpoint="http://127.0.0.1:5072",
+                yescaptcha_key="local",
+                proxy=endpoint,
+            )
+            self.assertTrue(prepared["ok"])
+            sid = str(prepared["id"])
+            try:
+                with adapter._lock:
+                    self.assertEqual(
+                        adapter._sessions[sid]["_managed_proxy_lease"], endpoint
+                    )
+                    stale_snapshot = adapter._sessions[sid]
+                    # Redis/admin refresh can replace the map object while the
+                    # worker still holds its original ``sess`` reference.
+                    adapter._sessions[sid] = dict(stale_snapshot)
+                adapter._release_session_proxy_lease(sid, stale_snapshot)
+                adapter._release_session_proxy_lease(sid, stale_snapshot)
+            finally:
+                with adapter._lock:
+                    adapter._sessions.pop(sid, None)
+
+        retain.assert_called_once_with(endpoint)
+        release.assert_called_once_with(endpoint)
+
+    def test_single_thread_start_failure_terminalizes_session_and_releases_lease(self):
+        sid = "single-thread-start-failure"
+        worker = mock.Mock()
+        worker.start.side_effect = RuntimeError("thread quota")
+        with adapter._lock:
+            adapter._sessions[sid] = {
+                "id": sid,
+                "status": "queued",
+                "email": "thread-fail@example.invalid",
+                "password": "Aa123456!xZ",
+                "_receiver": object(),
+                "_managed_proxy_lease": "http://managed.invalid:1234",
+            }
+        try:
+            with mock.patch.object(
+                adapter,
+                "_prepare_registration_session",
+                return_value={"ok": True, "id": sid},
+            ), mock.patch.object(
+                adapter.threading, "Thread", return_value=worker
+            ), mock.patch.object(
+                adapter, "_release_session_proxy_lease"
+            ) as release, mock.patch.object(
+                adapter, "_mirror_reg_sess"
+            ), mock.patch.object(adapter, "_record_register_task"):
+                result = adapter._start_one_registration(
+                    captcha_provider="local",
+                    captcha_endpoint="http://127.0.0.1:5072",
+                    yescaptcha_key="local",
+                    proxy="http://managed.invalid:1234",
+                )
+
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["status"], "error")
+            with adapter._lock:
+                current = adapter._sessions[sid]
+                self.assertEqual(current["status"], "error")
+                self.assertNotIn("_receiver", current)
+            release.assert_called_once_with(sid)
+        finally:
+            with adapter._lock:
+                adapter._sessions.pop(sid, None)
+
+    def test_batch_thread_start_failure_releases_runner_claim(self):
+        bid = "batch-thread-start-failure"
+        batch = {
+            "id": bid,
+            "status": "queued",
+            "count": 2,
+            "session_ids": [],
+            "finished": 0,
+            "ok_count": 0,
+            "fail_count": 0,
+            "cancel_count": 0,
+        }
+        failed_thread = mock.Mock()
+        failed_thread.start.side_effect = RuntimeError("thread quota")
+        with adapter._lock:
+            adapter._batches[bid] = batch
+            adapter._active_batch_runners.pop(bid, None)
+        try:
+            with mock.patch.object(
+                adapter, "_reg_redis_configured", return_value=False
+            ), mock.patch.object(
+                adapter, "_reg_redis", return_value=False
+            ), mock.patch.object(
+                adapter,
+                "_load_reg_batch",
+                side_effect=lambda key: adapter._batches.get(key),
+            ), mock.patch.object(
+                adapter, "wait_for_local_solver", return_value={"ready": True}
+            ), mock.patch.object(
+                adapter, "_proxy_pool", return_value=[]
+            ), mock.patch.object(
+                adapter.threading, "Thread", return_value=failed_thread
+            ), mock.patch.object(
+                adapter, "_mirror_reg_batch"
+            ), mock.patch.object(adapter, "_record_register_task"):
+                result = adapter._spawn_batch_runner(
+                    bid,
+                    remaining=2,
+                    concurrency=2,
+                    stagger_ms=0,
+                    captcha_provider="local",
+                    captcha_endpoint="http://127.0.0.1:5072",
+                    yescaptcha_key="local",
+                    proxy="",
+                    moemail_api_key=None,
+                    moemail_base_url=None,
+                    prefix=None,
+                    domain=None,
+                    expiry_ms=None,
+                )
+
+            self.assertFalse(result["ok"])
+            with adapter._lock:
+                self.assertEqual(adapter._batches[bid]["status"], "error")
+                self.assertFalse(adapter._batches[bid]["runner_alive"])
+                self.assertNotIn(bid, adapter._active_batch_runners)
+        finally:
+            with adapter._lock:
+                adapter._batches.pop(bid, None)
+                adapter._active_batch_runners.pop(bid, None)
+
+    def test_renew_and_executor_start_failures_terminalize_batch(self):
+        class BadPool:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def __enter__(self):
+                raise RuntimeError("worker thread quota")
+
+            def __exit__(self, *_args):
+                return False
+
+        for mode in ("renew", "executor"):
+            with self.subTest(mode=mode):
+                bid = f"batch-inner-start-failure-{mode}"
+                batch = {
+                    "id": bid,
+                    "status": "queued",
+                    "count": 2,
+                    "session_ids": [],
+                    "finished": 0,
+                    "ok_count": 0,
+                    "fail_count": 0,
+                    "cancel_count": 0,
+                }
+
+                class InlineOuterThread:
+                    made = 0
+
+                    def __init__(self, target=None, **_kwargs):
+                        type(self).made += 1
+                        self.number = type(self).made
+                        self.target = target
+
+                    def start(self):
+                        if self.number == 1:
+                            return self.target()
+                        if mode == "renew":
+                            raise RuntimeError("renew thread quota")
+                        return None
+
+                with adapter._lock:
+                    adapter._batches[bid] = batch
+                    adapter._active_batch_runners.pop(bid, None)
+                try:
+                    patches = [
+                        mock.patch.object(
+                            adapter, "_reg_redis_configured", return_value=False
+                        ),
+                        mock.patch.object(adapter, "_reg_redis", return_value=False),
+                        mock.patch.object(
+                            adapter,
+                            "_load_reg_batch",
+                            side_effect=lambda key: adapter._batches.get(key),
+                        ),
+                        mock.patch.object(
+                            adapter,
+                            "wait_for_local_solver",
+                            return_value={"ready": True},
+                        ),
+                        mock.patch.object(adapter, "_proxy_pool", return_value=[]),
+                        mock.patch.object(
+                            adapter.threading, "Thread", InlineOuterThread
+                        ),
+                        mock.patch.object(adapter, "_mirror_reg_batch"),
+                        mock.patch.object(adapter, "_record_register_task"),
+                    ]
+                    if mode == "executor":
+                        patches.append(
+                            mock.patch(
+                                "concurrent.futures.ThreadPoolExecutor", BadPool
+                            )
+                        )
+                    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+                        if mode == "executor":
+                            with patches[8]:
+                                adapter._spawn_batch_runner(
+                                    bid,
+                                    remaining=2,
+                                    concurrency=2,
+                                    stagger_ms=0,
+                                    captcha_provider="local",
+                                    captcha_endpoint="http://127.0.0.1:5072",
+                                    yescaptcha_key="local",
+                                    proxy="",
+                                    moemail_api_key=None,
+                                    moemail_base_url=None,
+                                    prefix=None,
+                                    domain=None,
+                                    expiry_ms=None,
+                                )
+                        else:
+                            adapter._spawn_batch_runner(
+                                bid,
+                                remaining=2,
+                                concurrency=2,
+                                stagger_ms=0,
+                                captcha_provider="local",
+                                captcha_endpoint="http://127.0.0.1:5072",
+                                yescaptcha_key="local",
+                                proxy="",
+                                moemail_api_key=None,
+                                moemail_base_url=None,
+                                prefix=None,
+                                domain=None,
+                                expiry_ms=None,
+                            )
+
+                    with adapter._lock:
+                        current = adapter._batches[bid]
+                        self.assertEqual(current["status"], "error")
+                        self.assertEqual(current["finished"], 0)
+                        self.assertNotEqual(current["status"], "done")
+                        self.assertFalse(current["runner_alive"])
+                        self.assertNotIn(bid, adapter._active_batch_runners)
+                finally:
+                    with adapter._lock:
+                        adapter._batches.pop(bid, None)
+                        adapter._active_batch_runners.pop(bid, None)
+
+    def test_async_probe_delay_is_absolute_not_repeated_per_queue_item(self):
+        finished = threading.Event()
+        published = 0
+        published_lock = threading.Lock()
+
+        def publish(_sid, _summaries):
+            nonlocal published
+            with published_lock:
+                published += 1
+                if published == 6:
+                    finished.set()
+
+        started = time.monotonic()
+        with mock.patch.object(
+            adapter, "_probe_registered_accounts", return_value=[]
+        ), mock.patch.object(
+            adapter, "_publish_scheduled_registration_probe", side_effect=publish
+        ), mock.patch.dict(
+            os.environ, {"GROK2API_REG_ASYNC_PROBE_WORKERS": "2"}, clear=False
+        ):
+            for index in range(6):
+                result = adapter._schedule_registration_probe(
+                    f"async-probe-{index}", [f"account-{index}"], 0.15
+                )
+                self.assertTrue(result["scheduled"])
+            self.assertTrue(finished.wait(2), "async probe queue did not drain")
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.35)
+
+    def test_async_probe_immediate_task_preempts_far_future_task(self):
+        immediate_done = threading.Event()
+        published: list[str] = []
+        published_lock = threading.Lock()
+
+        def publish(sid, _summaries):
+            with published_lock:
+                published.append(sid)
+            if sid == "probe-now":
+                immediate_done.set()
+
+        with mock.patch.object(
+            adapter, "_probe_registered_accounts", return_value=[]
+        ), mock.patch.object(
+            adapter, "_publish_scheduled_registration_probe", side_effect=publish
+        ), mock.patch.dict(
+            os.environ, {"GROK2API_REG_ASYNC_PROBE_WORKERS": "2"}, clear=False
+        ):
+            self.assertTrue(
+                adapter._schedule_registration_probe(
+                    "probe-in-600s", ["slow-account"], 600
+                )["scheduled"]
+            )
+            started = time.monotonic()
+            self.assertTrue(
+                adapter._schedule_registration_probe(
+                    "probe-now", ["fast-account"], 0
+                )["scheduled"]
+            )
+            self.assertTrue(
+                immediate_done.wait(1),
+                "immediate probe was starved behind a future queue item",
+            )
+            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertNotIn("probe-in-600s", published)
+
+        # Remove the intentionally far-future fixture so daemon workers do not
+        # retain it for the rest of this test process.
+        while True:
+            try:
+                _due, _seq, queued_sid, _ids = (
+                    adapter._registration_probe_queue.get_nowait()
+                )
+            except adapter.queue.Empty:
+                break
+            else:
+                with adapter._registration_probe_workers_lock:
+                    adapter._registration_probe_pending.discard(queued_sid)
+                adapter._registration_probe_queue.task_done()
+
+    def test_wait_for_local_solver_does_not_swallow_cancel(self):
+        with mock.patch.object(
+            adapter,
+            "probe_local_solver",
+            return_value={"ok": False, "ready": False, "error": "down"},
+        ):
+            with self.assertRaises(adapter._RegCancelled):
+                adapter.wait_for_local_solver(
+                    "http://127.0.0.1:5072",
+                    timeout_sec=30,
+                    progress=mock.Mock(
+                        side_effect=adapter._RegCancelled("cancel during readiness")
+                    ),
+                )
+
     def test_interleaved_local_and_cloud_workers_use_frozen_solver_config(self):
         """Mutable globals/env must not redirect an already-admitted worker."""
         adapter.ensure_xconsole()
@@ -54,6 +444,7 @@ class RegistrationProgressTests(unittest.TestCase):
                         "auto_fallback_endpoint": kwargs.get(
                             "auto_fallback_endpoint"
                         ),
+                        "proxy": kwargs.get("proxy"),
                     }
                 self._endpoint = kwargs.get("endpoint")
 
@@ -171,6 +562,7 @@ class RegistrationProgressTests(unittest.TestCase):
                 "api_key": "local",
                 "endpoint": "http://127.0.0.1:5072",
                 "auto_fallback_endpoint": False,
+                "proxy": "proxy-local",
             },
         )
         self.assertEqual(
@@ -179,6 +571,7 @@ class RegistrationProgressTests(unittest.TestCase):
                 "api_key": "cloud-job-key",
                 "endpoint": "https://captured.example.invalid/api",
                 "auto_fallback_endpoint": True,
+                "proxy": "proxy-cloud",
             },
         )
 

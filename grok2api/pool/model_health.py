@@ -103,12 +103,9 @@ def _probe_http_client(account_id: str | None = None) -> httpx.Client:
     global _http_client
     proxy_url: str | None = None
     if account_id:
-        try:
-            from grok2api.upstream.proxy_pool import pick_proxy_for_account
+        from grok2api.upstream.proxy_pool import pick_proxy_for_account
 
-            proxy_url = pick_proxy_for_account(account_id)
-        except Exception:
-            proxy_url = None
+        proxy_url = pick_proxy_for_account(account_id)
 
     if not proxy_url:
         with _http_client_lock:

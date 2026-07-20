@@ -1,20 +1,20 @@
-# haizhugrok
+# haizhugrok2
 
 > `grokcli-2api` 高并发注册稳定性增强版。部署源码与镜像均来自
-> [`Liuhaizhu996/haizhugrok`](https://github.com/Liuhaizhu996/haizhugrok)，
+> [`Liuhaizhu996/haizhugrok2`](https://github.com/Liuhaizhu996/haizhugrok2)，
 > 不会拉取原始上游代码。为兼容既有配置，容器名、Compose 服务名和程序内部名称仍保留 `grokcli-2api`。
 
 把 **Grok OIDC 登录态** 转成 **OpenAI / Anthropic 兼容 API**，并附带 Web 管理台：多 API Key、多账号轮询、设备码 / SSO / JSON 导入导出、协议注册。
 
-**当前版本：v2.0.1** · Docker 入口自动 migrate · 空库 schema_migrations 修复 · Go 主进程
+**当前源码版本：v2.1.0** · 多协议节点导入 · 高并发本地过盾收敛 · Go 主进程
 
-[![GHCR](https://img.shields.io/badge/ghcr.io-liuhaizhu996%2Fhaizhugrok-blue)](https://github.com/users/Liuhaizhu996/packages/container/package/haizhugrok)
-[![Build and push GHCR](https://github.com/Liuhaizhu996/haizhugrok/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/Liuhaizhu996/haizhugrok/actions/workflows/docker-publish.yml)
+[![GHCR](https://img.shields.io/badge/ghcr.io-liuhaizhu996%2Fhaizhugrok2-blue)](https://github.com/users/Liuhaizhu996/packages/container/package/haizhugrok2)
+[![Build and push GHCR](https://github.com/Liuhaizhu996/haizhugrok2/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/Liuhaizhu996/haizhugrok2/actions/workflows/docker-publish.yml)
 
 | 镜像（全小写） | 说明 |
 |----------------|------|
-| `ghcr.io/liuhaizhu996/haizhugrok:2.0.1` | 当前增强版 |
-| `ghcr.io/liuhaizhu996/haizhugrok:edge` | 本仓库 `main` 最新构建 |
+| `ghcr.io/liuhaizhu996/haizhugrok2:2.1.0` | 当前增强版（本仓库发布后生成） |
+| `ghcr.io/liuhaizhu996/haizhugrok2:edge` | 本仓库 `main` 最新构建 |
 
 > **分支**：本仓库默认 `main`，包含注册高负载卡顿修复。原始项目仅作为
 > [`upstream`](https://github.com/HM2899/grokcli-2api) 来源保留，不用于下面的部署命令。
@@ -76,14 +76,15 @@
 
 ---
 
-## 本版本重点（v2.0.1）
+## 本版本重点（v2.1.0）
 
 | 能力 | 行为 |
 |------|------|
-| **Docker 自动迁移** | `entrypoint` 启动前执行 `grok2api-migrate up`；空库自动建 `schema_migrations` + SQL |
-| **空库 fail-closed 修复** | 不再因 `relation "schema_migrations" does not exist` 卡在 `/ready` 503 |
-| **入口开关** | `GROK2API_AUTO_MIGRATE=0` 可跳过；应用进程仍只校验不改 schema |
-| **继承 v2.0.0** | Go 主进程 · 流式 tool 可靠性 · 管理台/冷却统计对齐 |
+| **多协议节点导入** | 协议注册可导入 SS / VMess / VLESS / Trojan / Hysteria2，并为每个节点启动独立 Mihomo loopback listener |
+| **同出口注册** | 本地 Turnstile、OIDC/SSO 与注册 HTTP 全程固定同一节点；节点 URI + YesCaptcha 会在启动前拒绝 |
+| **高并发过盾收敛** | 本地 solver 槽位按 `TURNSTILE_THREAD` 对齐，排队带超时、心跳、取消和孤儿任务回收 |
+| **节点生命周期** | 活跃注册持有 endpoint lease；128 节点上限下只淘汰空闲 LRU，不中断进行中的任务 |
+| **继承 v2.0.1** | Docker 自动 migrate · 空库 `schema_migrations` 修复 · Go 主进程 |
 
 
 继承 v1.9.92：CPA 风格 prompt cache · 同会话粘号 · 首字延迟热路径 · 用量明细补齐。
@@ -95,8 +96,8 @@
 ### 方式 A：Docker Compose（推荐）
 
 ```bash
-git clone https://github.com/Liuhaizhu996/haizhugrok.git
-cd haizhugrok
+git clone https://github.com/Liuhaizhu996/haizhugrok2.git
+cd haizhugrok2
 cp .env.example .env
 # 编辑 .env：至少改 GROK2API_ADMIN_PASSWORD；生产请改 Postgres 密码
 
@@ -127,6 +128,7 @@ TURNSTILE_THREAD=3 GROK2API_REG_CONCURRENCY=3 docker compose up -d --build
 | `GROK2API_INLINE_SOLVER` | `1` | `1` 时入口脚本在主容器内启动过盾 |
 | `GROK2API_REG_CONCURRENCY` | `3` | 协议注册默认并发 |
 | `GROK2API_REG_GLOBAL_INFLIGHT` | `6` | 跨批次全局同时注册上限 |
+| `GROK2API_LOCAL_CAPTCHA_INFLIGHT` | `= TURNSTILE_THREAD` | 注册侧同时提交到本地过盾的槽位数；不再强制单线程 |
 | `GROK2API_LOCAL_CAPTCHA_QUEUE_TIMEOUT_SEC` | `240` | 本地 solver 排队硬截止；超时后该任务失败收敛，不再永久卡住 |
 | `GROK2API_REG_TTL_SEC` | `259200`（72h） | 注册批次/会话 Redis TTL（大批量可调高） |
 | `GROK2API_REG_WATCHDOG_SEC` | `45` | 运行中自愈扫描间隔 |
@@ -172,7 +174,7 @@ DATABASE_URL=postgresql://grok2api:grok2api@postgres:5432/grok2api
 Docker / GHCR **镜像名必须全小写**。本增强版镜像固定使用：
 
 ```text
-ghcr.io/liuhaizhu996/haizhugrok
+ghcr.io/liuhaizhu996/haizhugrok2
 ```
 
 当前仓库和 GHCR 包为 private 时，必须先用具备 `read:packages`（私有仓库同时需要 `repo`）权限的 GitHub Token 登录：
@@ -185,9 +187,9 @@ echo "$GITHUB_TOKEN" | docker login ghcr.io -u YOUR_GITHUB_USERNAME --password-s
 **正确示例：**
 
 ```bash
-docker pull ghcr.io/liuhaizhu996/haizhugrok:2.0.1
+docker pull ghcr.io/liuhaizhu996/haizhugrok2:2.1.0
 # 或跟随本仓库 main 最新构建
-docker pull ghcr.io/liuhaizhu996/haizhugrok:edge
+docker pull ghcr.io/liuhaizhu996/haizhugrok2:edge
 ```
 
 最小 compose 示例（内联 redis + postgres，**不要**给 DB 映射宿主机端口）：
@@ -224,7 +226,7 @@ services:
       retries: 10
 
   grokcli-2api:
-    image: ghcr.io/liuhaizhu996/haizhugrok:2.0.1
+    image: ghcr.io/liuhaizhu996/haizhugrok2:2.1.0
     ports:
       # 只映射应用；不要给 postgres/redis 加 ports
       - "3000:3000"
@@ -472,6 +474,25 @@ API：
 邮箱有效期：MoeMail 支持 1 小时 / 1 天 / 3 天 / 永久；YYDS / GPTMail 临时邮箱约 24 小时。
 新注册账号入池后默认 **延迟 30s** 再自动测活；可在管理台「测活等待秒」调整，或用环境变量 `GROK2API_REG_PROBE_DELAY_SEC`（`0`=立即测活）。
 
+#### 代理池与节点格式
+
+管理台「协议注册」里的注册代理池支持直接粘贴节点：
+
+- 直连代理：`http(s)://host:port`、`socks5(h)://host:port`，以及兼容格式 `host:port:user:pass`（必须显式填写端口）
+- 节点 URI：`ss://`、`vmess://`（传统 base64 JSON 与新版标准 URI）、`vless://`、`trojan://`、`hysteria2://`、`hy2://`
+- 整包导入：支持粘贴一整包 base64 编码的节点列表
+- 多节点文本必须**一行一个节点**；不支持订阅 URL，也不解析 Clash YAML
+- 单次本地导入默认上限为 256 KiB / 128 个条目，可通过 `GROK2API_PROXY_NODE_MAX_IMPORT_BYTES`、`GROK2API_PROXY_NODE_MAX_NODES` 调整
+- 已运行任务会租约锁定自己的节点；节点池长期轮换时只淘汰空闲的最久未使用节点，不会删除正在注册的监听器
+- VLESS/VMess/Trojan 支持 TLS/Reality、ECH、证书 pin，以及 `tcp/raw`、WebSocket、HTTP、H2、HTTPUpgrade、gRPC（`gun`）传输；VLESS 还支持 XHTTP 常用 `extra`/XMUX 字段
+- mKCP/KCP/Mekya 暂未实现；无法无损转换的 transport、gRPC/XHTTP 变体或多值证书约束会明确报错，不会静默降级
+
+节点协议由镜像内置的 **Mihomo** 提供运行支持。节点 URI 必须配合本地过盾（`local` captcha solver），Turnstile 与后续注册请求才会使用同一个节点出口；选择 YesCaptcha 时任务会在启动前明确拒绝，避免出口不一致。
+
+> 这里的节点 URI 导入当前只用于协议注册链路。账号出站代理池仍填写已经可连接的 `http(s)://` / `socks5(h)://` endpoint；不要把节点 URI 直接填入账号出站代理设置。
+
+> 节点 URI 通常包含服务器地址、UUID、密码或其他连接凭据。请像保护密码一样保管 `.env`、数据库备份和管理台截图，不要把完整节点 URI 写入日志或公开提交。
+
 ---
 
 ## 运维
@@ -496,16 +517,16 @@ docker exec grokcli-2api sh -c 'echo TZ=$TZ; date'
 ```bash
 # 1) grok2api/app.py 的 APP_VERSION 与 internal/buildinfo.Version 必须与 git tag 一致（镜像路径全小写）
 # 2) 推 main → edge + 版本号；推 v* tag → 额外 latest + GitHub Release
-git add -A && git commit -m "release: v2.0.1"
+git add -A && git commit -m "release: v2.1.0"
 git push origin main
-git tag -a v2.0.1 -m "v2.0.1"
-git push origin v2.0.1
-gh release create v2.0.1 --title "v2.0.1 Docker auto-migrate + schema_migrations fix" --notes-file - <<'EOF'
+git tag -a v2.1.0 -m "v2.1.0"
+git push origin v2.1.0
+gh release create v2.1.0 --title "v2.1.0 多协议节点代理与高并发注册优化" --notes-file - <<'EOF'
 ## Highlights
-- Docker entrypoint 启动前自动执行 `grok2api-migrate up`，修复空库 `schema_migrations does not exist`
-- 保留应用进程 fail-closed 只校验、不改 schema 的合约
-- 可用 `GROK2API_AUTO_MIGRATE=0` 关闭入口自动迁移
-- 文档补充：备份 → migrate → verify → restart 运维恢复步骤
+- 协议注册支持 SS / VMess / VLESS / Trojan / Hysteria2 节点 URI 与整包 base64 节点列表
+- Mihomo 为每个节点提供独立 loopback listener，并用 lease + LRU 保护运行中任务
+- 本地 Turnstile 与注册请求固定同一出口；过盾排队支持并发、心跳、超时与取消
+- 配置检查只做本地解析与 listener 就绪验证，不向 x.ai / Turnstile 发压力请求
 EOF
 # 监视构建
 gh run list --workflow=docker-publish.yml --limit 3
@@ -514,11 +535,11 @@ gh run list --workflow=docker-publish.yml --limit 3
 成功后拉取（**必须小写**）：
 
 ```bash
-docker pull ghcr.io/liuhaizhu996/haizhugrok:2.0.1
-docker pull ghcr.io/liuhaizhu996/haizhugrok:edge
+docker pull ghcr.io/liuhaizhu996/haizhugrok2:2.1.0
+docker pull ghcr.io/liuhaizhu996/haizhugrok2:edge
 ```
 
-CI 会把 `github.repository` 强制转成小写后再推送，因此镜像路径固定为 `ghcr.io/liuhaizhu996/haizhugrok`。
+CI 会把 `github.repository` 强制转成小写后再推送，因此镜像路径固定为 `ghcr.io/liuhaizhu996/haizhugrok2`。
 `docker-publish.yml` 在 tag 推送时还会校验 `v*` 与 `APP_VERSION` 一致。
 
 **不要提交**：`.env`、`data/`、`docker-compose.override.yml`、`docker-rebuild.local.sh`、密钥与本地 SSO 备份、`bin/` 本地二进制。
@@ -570,7 +591,11 @@ docker-compose.yml                       # redis + postgres（内网）+ app
 
 ## 版本
 
-- **v2.0.1**（当前）
+- **v2.1.0**（当前）
+  - **节点代理导入**：SS / VMess / VLESS / Trojan / Hysteria2、整包 base64 节点列表；Mihomo 独立 loopback listener
+  - **高并发注册收敛**：本地过盾槽位、队列超时/心跳/取消、孤儿任务恢复；单任务全链路固定同一出口
+  - **节点生命周期与安全**：活跃 endpoint lease + 空闲 LRU；导入失败事务回滚；公开配置与日志统一隐藏节点及 API 凭据
+- **v2.0.1**
   - **Docker 入口自动 migrate**：启动前跑 `grok2api-migrate up`，空 Postgres 不再因 `schema_migrations` 缺失 fail-closed
   - 应用进程仍只校验 checksum（`GROK2API_REQUIRE_MIGRATIONS`）；入口可用 `GROK2API_AUTO_MIGRATE=0` 关闭
   - 文档补充备份 → migrate → verify → restart 恢复步骤
@@ -754,8 +779,8 @@ docker-compose.yml                       # redis + postgres（内网）+ app
 - **v1.9.45–1.9.38**：YYDS 域名、任务日志、JSON/SSO 进度、内联 hybrid 等
 - 上游更早的历史变更见 [HM2899/grokcli-2api Releases](https://github.com/HM2899/grokcli-2api/releases)；本增强版以当前仓库提交记录为准。
 
-> 镜像 tag 与 `grok2api/app.py` 的 `APP_VERSION` / `internal/buildinfo.Version` 一致（当前 **2.0.1**）。
-> 本增强版拉取路径固定为 **`ghcr.io/liuhaizhu996/haizhugrok`**（全小写）。
+> 镜像 tag 与 `grok2api/app.py` 的 `APP_VERSION` / `internal/buildinfo.Version` 一致（当前 **2.1.0**）。
+> 本增强版拉取路径固定为 **`ghcr.io/liuhaizhu996/haizhugrok2`**（全小写）。
 
 ## License
 
